@@ -209,6 +209,54 @@ pub struct I18n {
     #[cfg(target_os = "macos")]
     pub share_touch_section: &'static str,
 
+    // macOS Software Updates (Sparkle) & Plan C Local Code Signing
+    #[cfg(target_os = "macos")]
+    pub updates_group: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_auto_check: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_status_sparkle_ok: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_status_homebrew: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_status_adhoc: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_btn_check: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_homebrew_hint: &'static str,
+    #[cfg(target_os = "macos")]
+    pub updates_err_prefix: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_group: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_status_active: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_status_needs_resign: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_status_not_configured: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_desc: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_btn_enable: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_btn_resign: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_btn_remove: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_msg_enabled: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_msg_resigned: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_msg_removed: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_relaunch_hint: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_remove_title: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_remove_body: &'static str,
+    #[cfg(target_os = "macos")]
+    pub local_sign_remove_confirm: &'static str,
+
     // Dev-tools only strings (not compiled in release builds)
     #[cfg(feature = "dev-tools")]
     pub win_slot_title: &'static str,
@@ -434,6 +482,53 @@ const ZH_CN_MAC: I18n = I18n {
     tooltip_refresh_perms: "刷新",
     #[cfg(target_os = "macos")]
     share_touch_section: "触控与高级",
+
+    #[cfg(target_os = "macos")]
+    updates_group: "软件更新",
+    #[cfg(target_os = "macos")]
+    updates_auto_check: "自动检查更新",
+    #[cfg(target_os = "macos")]
+    updates_status_sparkle_ok: "Sparkle EdDSA 已验证签名可用",
+    #[cfg(target_os = "macos")]
+    updates_status_homebrew: "由 Homebrew Cask 托管更新（已禁用应用内覆盖）",
+    #[cfg(target_os = "macos")]
+    updates_status_adhoc: "独立打包构建（可在 DMG Release 后通过 Sparkle 接收更新）",
+    #[cfg(target_os = "macos")]
+    updates_btn_check: "检查更新…",
+    #[cfg(target_os = "macos")]
+    updates_homebrew_hint: "终端执行: brew upgrade --cask MakeDieOrz/tap/sillicon",
+    #[cfg(target_os = "macos")]
+    updates_err_prefix: "无法打开更新检查",
+    #[cfg(target_os = "macos")]
+    local_sign_group: "本机权限保留签名",
+    #[cfg(target_os = "macos")]
+    local_sign_status_active: "已启用共用签名证书",
+    #[cfg(target_os = "macos")]
+    local_sign_status_needs_resign: "证书已就绪，需要重新签名应用",
+    #[cfg(target_os = "macos")]
+    local_sign_status_not_configured: "未配置（ad-hoc 签名，更新后会重问 TCC 权限）",
+    #[cfg(target_os = "macos")]
+    local_sign_desc: "与 MacOver 共用本机 MakeDieOrz Local Signer 证书就地重签，更新后保留屏幕录制与辅助功能授权。",
+    #[cfg(target_os = "macos")]
+    local_sign_btn_enable: "启用本机签名",
+    #[cfg(target_os = "macos")]
+    local_sign_btn_resign: "重新签名",
+    #[cfg(target_os = "macos")]
+    local_sign_btn_remove: "移除共用证书",
+    #[cfg(target_os = "macos")]
+    local_sign_msg_enabled: "已配置共用本机证书并完成 Sillicon.app 签名。",
+    #[cfg(target_os = "macos")]
+    local_sign_msg_resigned: "已使用共用本机证书重新签名 Sillicon.app。",
+    #[cfg(target_os = "macos")]
+    local_sign_msg_removed: "已从登录钥匙串移除共用本机签名证书。",
+    #[cfg(target_os = "macos")]
+    local_sign_relaunch_hint: "请退出并重新启动 Sillicon，使新的本机签名与 TCC 身份生效。",
+    #[cfg(target_os = "macos")]
+    local_sign_remove_title: "移除组织共用本机证书？",
+    #[cfg(target_os = "macos")]
+    local_sign_remove_body: "证书“MakeDieOrz Local Signer”由 Sillicon、MacOver 等 MakeDieOrz 应用共同使用。移除后不会改变当前应用已写入的签名，但后续更新将无法自动重签。",
+    #[cfg(target_os = "macos")]
+    local_sign_remove_confirm: "仍要移除",
 
     #[cfg(feature = "dev-tools")]
     win_slot_title: "Sillicon · 槽位拓扑",
@@ -676,6 +771,53 @@ const EN_US_MAC: I18n = I18n {
     tooltip_refresh_perms: "Refresh",
     #[cfg(target_os = "macos")]
     share_touch_section: "Touch & Advanced",
+
+    #[cfg(target_os = "macos")]
+    updates_group: "Software Updates",
+    #[cfg(target_os = "macos")]
+    updates_auto_check: "Automatically check for updates",
+    #[cfg(target_os = "macos")]
+    updates_status_sparkle_ok: "Sparkle EdDSA update verification active",
+    #[cfg(target_os = "macos")]
+    updates_status_homebrew: "Managed by Homebrew Cask (in-app Sparkle disabled)",
+    #[cfg(target_os = "macos")]
+    updates_status_adhoc: "Standalone build (Sparkle initializes inside packaged .app)",
+    #[cfg(target_os = "macos")]
+    updates_btn_check: "Check for Updates…",
+    #[cfg(target_os = "macos")]
+    updates_homebrew_hint: "Run in Terminal: brew upgrade --cask MakeDieOrz/tap/sillicon",
+    #[cfg(target_os = "macos")]
+    updates_err_prefix: "Update check unavailable",
+    #[cfg(target_os = "macos")]
+    local_sign_group: "Local Code Signing",
+    #[cfg(target_os = "macos")]
+    local_sign_status_active: "Shared Local Signer Active",
+    #[cfg(target_os = "macos")]
+    local_sign_status_needs_resign: "Certificate Ready — Re-Sign Required",
+    #[cfg(target_os = "macos")]
+    local_sign_status_not_configured: "Not Configured (ad-hoc updates re-prompt TCC)",
+    #[cfg(target_os = "macos")]
+    local_sign_desc: "Shares the machine-local MakeDieOrz Local Signer certificate with MacOver to keep Screen Recording & Accessibility permissions across updates.",
+    #[cfg(target_os = "macos")]
+    local_sign_btn_enable: "Enable Local Signing",
+    #[cfg(target_os = "macos")]
+    local_sign_btn_resign: "Re-Sign App",
+    #[cfg(target_os = "macos")]
+    local_sign_btn_remove: "Remove Shared Certificate",
+    #[cfg(target_os = "macos")]
+    local_sign_msg_enabled: "Configured shared local certificate and signed Sillicon.app.",
+    #[cfg(target_os = "macos")]
+    local_sign_msg_resigned: "Re-signed Sillicon.app with the shared local certificate.",
+    #[cfg(target_os = "macos")]
+    local_sign_msg_removed: "Removed shared local signing certificate from login keychain.",
+    #[cfg(target_os = "macos")]
+    local_sign_relaunch_hint: "Relaunch Sillicon for the updated signature and TCC identity to take effect.",
+    #[cfg(target_os = "macos")]
+    local_sign_remove_title: "Remove Shared Local Certificate?",
+    #[cfg(target_os = "macos")]
+    local_sign_remove_body: "\"MakeDieOrz Local Signer\" is shared by Sillicon, MacOver, and other MakeDieOrz apps. Removing it leaves current signatures intact, but future updates cannot auto re-sign.",
+    #[cfg(target_os = "macos")]
+    local_sign_remove_confirm: "Remove Certificate",
 
     #[cfg(feature = "dev-tools")]
     win_slot_title: "Sillicon · Slot Topology",

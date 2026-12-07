@@ -15,6 +15,8 @@ use eframe::egui::{
 
 use crate::config::PersistedQualityMode;
 use crate::i18n::{I18n, Language};
+#[cfg(target_os = "macos")]
+use crate::local_signing::LocalSigningState;
 use crate::session::ConsoleSharedSnapshot;
 #[cfg(target_os = "macos")]
 use crate::session::{launch_menu_bar_host, open_macos_privacy_settings};
@@ -1219,6 +1221,9 @@ pub fn render_macos_settings_contents(
                     }
                 });
         });
+
+    #[cfg(target_os = "macos")]
+    render_remove_local_cert_confirm_modal(app, ui.ctx(), tok, t);
 }
 
 fn render_mac_settings_tab_btn(
@@ -1360,6 +1365,193 @@ fn render_mac_settings_general(
             mac_switch(ui, tok, &mut app.runtime.virtual_smb_drive, true);
         });
     });
+
+    #[cfg(target_os = "macos")]
+    {
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new(t.updates_group)
+                .size(13.0)
+                .strong()
+                .color(tok.label_primary),
+        );
+        ui.add_space(6.0);
+        let sp = app.sparkle_status;
+        let updates_sub = if sp.managed_by_homebrew {
+            t.updates_status_homebrew
+        } else if sp.updater_started && sp.eddsa_configured {
+            t.updates_status_sparkle_ok
+        } else {
+            t.updates_status_adhoc
+        };
+        mac_inset_group(ui, tok, |ui| {
+            mac_form_row(ui, tok, t.updates_auto_check, Some(updates_sub), |ui| {
+                let mut auto = sp.automatically_checks;
+                if mac_switch(ui, tok, &mut auto, sp.updater_started).changed() {
+                    match sillicon_desktop_shell::sparkle::set_auto_checks(auto) {
+                        Ok(()) => {
+                            app.sparkle_status = sillicon_desktop_shell::sparkle::status();
+                            app.updates_status_error = None;
+                        }
+                        Err(err) => {
+                            app.updates_status_error = Some(err.to_owned());
+                        }
+                    }
+                }
+            });
+            mac_hairline(ui, tok, 14.0);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let can_check = sp.updater_started && sp.can_check_for_updates;
+                        if sp.managed_by_homebrew {
+                            ui.label(
+                                RichText::new(t.updates_homebrew_hint)
+                                    .size(11.5)
+                                    .color(tok.label_secondary),
+                            );
+                        } else if mac_bordered_button(ui, tok, t.updates_btn_check).clicked() {
+                            if can_check {
+                                match sillicon_desktop_shell::sparkle::check_for_updates() {
+                                    Ok(()) => app.updates_status_error = None,
+                                    Err(err) => app.updates_status_error = Some(err.to_owned()),
+                                }
+                            } else {
+                                app.updates_status_error = Some(t.updates_err_prefix.to_owned());
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.5)
+                                    .color(tok.label_secondary),
+                            );
+                        });
+                    });
+                    if let Some(err) = &app.updates_status_error {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("{}: {err}", t.updates_err_prefix))
+                                .size(11.0)
+                                .color(tok.status_orange),
+                        );
+                    }
+                });
+        });
+
+        ui.add_space(16.0);
+        ui.label(
+            RichText::new(t.local_sign_group)
+                .size(13.0)
+                .strong()
+                .color(tok.label_primary),
+        );
+        ui.add_space(6.0);
+        mac_inset_group(ui, tok, |ui| {
+            let (status_icon, status_col, status_text) = match &app.local_signing_status.state {
+                LocalSigningState::Active { .. } => {
+                    (UiIcon::CheckCircle, tok.status_green, t.local_sign_status_active)
+                }
+                LocalSigningState::CertificateReadyNeedsResign { .. } => (
+                    UiIcon::AlertCircle,
+                    tok.status_orange,
+                    t.local_sign_status_needs_resign,
+                ),
+                LocalSigningState::NotConfigured => (
+                    UiIcon::InfoCircle,
+                    tok.label_secondary,
+                    t.local_sign_status_not_configured,
+                ),
+            };
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                        paint_ui_icon(ui.painter(), ir, status_icon, status_col);
+                        ui.label(RichText::new(status_text).size(13.0).color(tok.label_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(sha1) = &app.local_signing_status.identity_sha1 {
+                                let short: String = sha1.chars().take(8).collect();
+                                ui.label(
+                                    RichText::new(short)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(tok.label_secondary),
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(t.local_sign_desc)
+                            .size(11.0)
+                            .color(tok.label_secondary),
+                    );
+                });
+
+            mac_hairline(ui, tok, 14.0);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let busy = app.local_signing_busy;
+                        match app.local_signing_status.state {
+                            LocalSigningState::NotConfigured => {
+                                if mac_primary_button(ui, tok, t.local_sign_btn_enable, !busy)
+                                    .clicked()
+                                {
+                                    app.trigger_local_signing_setup();
+                                }
+                            }
+                            LocalSigningState::CertificateReadyNeedsResign { .. }
+                            | LocalSigningState::Active { .. } => {
+                                if mac_bordered_button(ui, tok, t.local_sign_btn_resign).clicked()
+                                    && !busy
+                                {
+                                    app.trigger_local_signing_apply();
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let btn = egui::Button::new(
+                                        RichText::new(t.local_sign_btn_remove)
+                                            .size(12.5)
+                                            .color(tok.status_red),
+                                    )
+                                    .fill(tok.control_fill)
+                                    .stroke(Stroke::new(0.5_f32, tok.control_stroke))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(0.0, 26.0));
+                                    if ui.add_enabled(!busy, btn).clicked() {
+                                        app.show_remove_local_cert_confirm = true;
+                                    }
+                                });
+                            }
+                        }
+                        if busy {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        }
+                    });
+                    if let Some((msg, is_err)) = &app.local_signing_message {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(msg)
+                                .size(11.5)
+                                .color(if *is_err { tok.status_orange } else { tok.status_green }),
+                        );
+                    }
+                    if app.local_signing_requires_relaunch {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(t.local_sign_relaunch_hint)
+                                .size(11.5)
+                                .color(tok.accent),
+                        );
+                    }
+                });
+        });
+    }
 
     ui.add_space(16.0);
 
@@ -1840,5 +2032,53 @@ fn render_macos_modals(
         } else if !open {
             app.show_all_apps_modal = false;
         }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn render_remove_local_cert_confirm_modal(
+    app: &mut SilliconConsoleApp,
+    ctx: &egui::Context,
+    tok: &MacTokens,
+    t: &I18n,
+) {
+    if !app.show_remove_local_cert_confirm {
+        return;
+    }
+    let mut open = true;
+    egui::Window::new(t.local_sign_remove_title)
+        .id(Id::new("sillicon_remove_local_cert_confirm"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(380.0, 140.0))
+        .show(ctx, |ui| {
+            ui.label(
+                RichText::new(t.local_sign_remove_body)
+                    .size(12.5)
+                    .color(tok.label_secondary),
+            );
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let confirm_btn = egui::Button::new(
+                    RichText::new(t.local_sign_remove_confirm)
+                        .size(13.0)
+                        .color(Color32::WHITE),
+                )
+                .fill(tok.status_red)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(6));
+                if ui.add(confirm_btn).clicked() {
+                    app.show_remove_local_cert_confirm = false;
+                    app.trigger_local_signing_remove();
+                }
+                if mac_bordered_button(ui, tok, t.action_cancel).clicked() {
+                    app.show_remove_local_cert_confirm = false;
+                }
+            });
+        });
+    if !open {
+        app.show_remove_local_cert_confirm = false;
     }
 }

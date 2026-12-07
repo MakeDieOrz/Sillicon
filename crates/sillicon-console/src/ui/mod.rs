@@ -17,6 +17,12 @@ use crate::config::{PersistedBundleRule, PersistedConsoleConfig, PersistedQualit
 use crate::i18n::{Language, strings_for};
 use crate::session::{BundleRemapRule, ConsoleRuntime, ConsoleSharedSnapshot, HostProfile};
 #[cfg(target_os = "macos")]
+use crate::local_signing::{
+    self, LiveCommandExecutor, LocalSigningStatusSnapshot, default_login_keychain_path,
+    inspect_status, is_managed_by_homebrew, remove_local_certificate, resign_app,
+    resolve_current_app_bundle_path, setup_local_certificate,
+};
+#[cfg(target_os = "macos")]
 use crate::session::detect_local_lan_ipv4;
 #[cfg(feature = "dev-tools")]
 use crate::theme::StudioPalette;
@@ -67,6 +73,24 @@ pub struct ConsoleLaunchOptions {
     pub preview_screen: Option<PreviewScreen>,
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSigningSuccessKind {
+    Refreshed,
+    Enabled,
+    Resigned,
+    Removed,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct LocalSigningTaskResult {
+    pub snapshot: LocalSigningStatusSnapshot,
+    pub success_kind: Option<LocalSigningSuccessKind>,
+    pub error_msg: Option<String>,
+    pub requires_relaunch: bool,
+}
+
 /// Main `eframe::App` hosting the redesigned macOS HIG & Windows 11 Fluent 2 UI.
 pub struct SilliconConsoleApp {
     pub platform_ui: PlatformUi,
@@ -113,6 +137,24 @@ pub struct SilliconConsoleApp {
     pub skip_config_save: bool,
     pub macos_settings_tab: MacSettingsTab,
     pub mac_diag_expanded: bool,
+
+    // macOS Sparkle & Plan C Local Code Signing state
+    #[cfg(target_os = "macos")]
+    pub sparkle_status: sillicon_desktop_shell::sparkle::SparkleStatus,
+    #[cfg(target_os = "macos")]
+    pub updates_status_error: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub local_signing_status: LocalSigningStatusSnapshot,
+    #[cfg(target_os = "macos")]
+    pub local_signing_busy: bool,
+    #[cfg(target_os = "macos")]
+    pub local_signing_message: Option<(String, bool)>,
+    #[cfg(target_os = "macos")]
+    pub local_signing_requires_relaunch: bool,
+    #[cfg(target_os = "macos")]
+    pub show_remove_local_cert_confirm: bool,
+    #[cfg(target_os = "macos")]
+    pub local_signing_rx: Option<std::sync::mpsc::Receiver<LocalSigningTaskResult>>,
 
     // Windows InfoBar & SettingsExpander state
     pub win_infobar_host_id: Option<String>,
@@ -246,6 +288,15 @@ impl SilliconConsoleApp {
                 .unwrap_or(0)
         };
 
+        #[cfg(target_os = "macos")]
+        let (sparkle_status, initial_app_path) = {
+            let app_path = resolve_current_app_bundle_path();
+            let managed_by_brew = is_managed_by_homebrew(&app_path);
+            let start_sparkle = !opts.demo_mode && opts.preview_screen.is_none();
+            let status = sillicon_desktop_shell::sparkle::init(start_sparkle, managed_by_brew);
+            (status, app_path)
+        };
+
         let mut app = Self {
             platform_ui: opts.platform_ui,
             demo_mode: opts.demo_mode,
@@ -290,6 +341,26 @@ impl SilliconConsoleApp {
             macos_settings_tab: MacSettingsTab::General,
             mac_diag_expanded: false,
 
+            #[cfg(target_os = "macos")]
+            sparkle_status,
+            #[cfg(target_os = "macos")]
+            updates_status_error: None,
+            #[cfg(target_os = "macos")]
+            local_signing_status: LocalSigningStatusSnapshot {
+                app_path: initial_app_path,
+                ..LocalSigningStatusSnapshot::default()
+            },
+            #[cfg(target_os = "macos")]
+            local_signing_busy: false,
+            #[cfg(target_os = "macos")]
+            local_signing_message: None,
+            #[cfg(target_os = "macos")]
+            local_signing_requires_relaunch: false,
+            #[cfg(target_os = "macos")]
+            show_remove_local_cert_confirm: false,
+            #[cfg(target_os = "macos")]
+            local_signing_rx: None,
+
             win_infobar_host_id: None,
             win_infobar_dismissed_id: None,
             win_keyboard_expanded: true,
@@ -320,6 +391,10 @@ impl SilliconConsoleApp {
         app.last_saved_config = app.to_persisted_config();
         if let Some(screen) = opts.preview_screen {
             app.apply_preview_screen(screen);
+        }
+        #[cfg(target_os = "macos")]
+        if !opts.demo_mode && opts.preview_screen.is_none() {
+            app.refresh_local_signing_status();
         }
         app
     }
@@ -616,6 +691,126 @@ impl SilliconConsoleApp {
         self.runtime.apply_host_track_policy(d.beacon.host_track);
         profile
     }
+
+    #[cfg(target_os = "macos")]
+    fn spawn_local_signing_task(
+        &mut self,
+        work: impl FnOnce(&str, &str) -> Result<LocalSigningSuccessKind, local_signing::LocalSigningError>
+            + Send
+            + 'static,
+    ) {
+        if self.local_signing_busy {
+            return;
+        }
+        self.local_signing_busy = true;
+        let app_path = resolve_current_app_bundle_path();
+        let keychain = default_login_keychain_path();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.local_signing_rx = Some(rx);
+        std::thread::spawn(move || {
+            let exec = LiveCommandExecutor;
+            let outcome = work(&app_path, &keychain);
+            let snapshot = inspect_status(&app_path, Some(&keychain), true, &exec);
+            let msg = match outcome {
+                Ok(kind) => LocalSigningTaskResult {
+                    requires_relaunch: matches!(
+                        kind,
+                        LocalSigningSuccessKind::Enabled | LocalSigningSuccessKind::Resigned
+                    ) && snapshot.is_app_signed_with_local_cert,
+                    snapshot,
+                    success_kind: Some(kind),
+                    error_msg: None,
+                },
+                Err(err) => LocalSigningTaskResult {
+                    snapshot,
+                    success_kind: None,
+                    error_msg: Some(err.to_string()),
+                    requires_relaunch: false,
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn refresh_local_signing_status(&mut self) {
+        self.spawn_local_signing_task(|_, _| Ok(LocalSigningSuccessKind::Refreshed));
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn trigger_local_signing_setup(&mut self) {
+        self.local_signing_message = None;
+        self.spawn_local_signing_task(|app_path, keychain| {
+            let exec = LiveCommandExecutor;
+            let id = setup_local_certificate(keychain, true, &exec)?;
+            if std::path::Path::new(app_path).exists() {
+                resign_app(app_path, Some(&id.sha1), Some(keychain), &exec)?;
+            }
+            Ok(LocalSigningSuccessKind::Enabled)
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn trigger_local_signing_apply(&mut self) {
+        self.local_signing_message = None;
+        self.spawn_local_signing_task(|app_path, keychain| {
+            let exec = LiveCommandExecutor;
+            resign_app(app_path, None, Some(keychain), &exec)?;
+            Ok(LocalSigningSuccessKind::Resigned)
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn trigger_local_signing_remove(&mut self) {
+        self.local_signing_message = None;
+        self.spawn_local_signing_task(|_, keychain| {
+            let exec = LiveCommandExecutor;
+            remove_local_certificate(keychain, &exec)?;
+            Ok(LocalSigningSuccessKind::Removed)
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn poll_local_signing_task(&mut self, t: &crate::i18n::I18n) {
+        let Some(rx) = &self.local_signing_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                self.local_signing_rx = None;
+                self.local_signing_busy = false;
+                self.local_signing_status = res.snapshot;
+                if let Some(err) = res.error_msg {
+                    self.local_signing_message = Some((err, true));
+                    self.local_signing_requires_relaunch = false;
+                } else if let Some(kind) = res.success_kind {
+                    match kind {
+                        LocalSigningSuccessKind::Refreshed => {}
+                        LocalSigningSuccessKind::Enabled => {
+                            self.local_signing_message =
+                                Some((t.local_sign_msg_enabled.to_owned(), false));
+                            self.local_signing_requires_relaunch = res.requires_relaunch;
+                        }
+                        LocalSigningSuccessKind::Resigned => {
+                            self.local_signing_message =
+                                Some((t.local_sign_msg_resigned.to_owned(), false));
+                            self.local_signing_requires_relaunch = res.requires_relaunch;
+                        }
+                        LocalSigningSuccessKind::Removed => {
+                            self.local_signing_message =
+                                Some((t.local_sign_msg_removed.to_owned(), false));
+                            self.local_signing_requires_relaunch = false;
+                        }
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.local_signing_rx = None;
+                self.local_signing_busy = false;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
 }
 
 impl Drop for SilliconConsoleApp {
@@ -641,6 +836,13 @@ impl eframe::App for SilliconConsoleApp {
         self.runtime.sync_remote_windows_if_updated();
 
         let t = strings_for(self.lang, self.platform_ui);
+        #[cfg(target_os = "macos")]
+        {
+            self.poll_local_signing_task(t);
+            if self.open_macos_settings && !self.demo_mode {
+                self.sparkle_status = sillicon_desktop_shell::sparkle::status();
+            }
+        }
         if self.last_title_lang != Some(self.lang) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.win_hub_title.to_owned()));
             self.last_title_lang = Some(self.lang);
@@ -656,7 +858,12 @@ impl eframe::App for SilliconConsoleApp {
         let is_dark = resolve_is_dark(ctx, self.theme_mode);
         let snap = self.runtime.snapshot();
 
-        if snap.connected || self.runtime.viewport_debounce_pending {
+        #[cfg(target_os = "macos")]
+        let busy_local_sign = self.local_signing_busy;
+        #[cfg(not(target_os = "macos"))]
+        let busy_local_sign = false;
+
+        if snap.connected || self.runtime.viewport_debounce_pending || busy_local_sign {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));

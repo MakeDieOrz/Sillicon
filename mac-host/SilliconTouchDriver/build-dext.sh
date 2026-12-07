@@ -15,7 +15,7 @@ CLANG_BIN="$(xcrun --sdk driverkit --find clang++)"
 BUILD_DIR="$ROOT_DIR/.build"
 GEN_DIR="$BUILD_DIR/generated"
 OBJ_DIR="$BUILD_DIR/obj"
-DEXT_DIR="$REPO_ROOT/dist/driverkit/io.github.makedieorz.sillicon.touchdriver.dext"
+DEXT_DIR="$REPO_ROOT/dist/driverkit/app.makedie.Sillicon.touchdriver.dext"
 
 rm -rf "$GEN_DIR" "$OBJ_DIR" "$DEXT_DIR"
 mkdir -p "$GEN_DIR" "$OBJ_DIR" "$DEXT_DIR"
@@ -54,17 +54,17 @@ for src in "$ROOT_DIR/Sources/"*.cpp "$GEN_DIR/"*.iig.cpp; do
   OBJS+=("$obj")
 done
 
-echo "==> [3/3] Linking io.github.makedieorz.sillicon.touchdriver.dext..."
+echo "==> [3/3] Linking app.makedie.Sillicon.touchdriver.dext..."
 "$CLANG_BIN" \
   -target "arm64-apple-driverkit${DK_VERSION}" \
   -isysroot "$SDK_DK" \
   -framework DriverKit \
   -framework HIDDriverKit \
   "${OBJS[@]}" \
-  -o "$DEXT_DIR/io.github.makedieorz.sillicon.touchdriver"
+  -o "$DEXT_DIR/app.makedie.Sillicon.touchdriver"
 
 cp "$ROOT_DIR/Info.plist" "$DEXT_DIR/Info.plist"
-chmod +x "$DEXT_DIR/io.github.makedieorz.sillicon.touchdriver"
+chmod +x "$DEXT_DIR/app.makedie.Sillicon.touchdriver"
 
 echo "DriverKit build complete: $DEXT_DIR"
-file "$DEXT_DIR/io.github.makedieorz.sillicon.touchdriver"
+file "$DEXT_DIR/app.makedie.Sillicon.touchdriver"

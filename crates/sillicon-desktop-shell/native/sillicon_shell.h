@@ -233,6 +233,21 @@ int32_t sillicon_shell_attach_local_window_capture(
 
 bool sillicon_shell_pump_events(sillicon_shell_ctx_t* ctx);
 
+typedef struct sillicon_sparkle_status {
+    bool framework_loaded;
+    bool eddsa_configured;
+    bool feed_configured;
+    bool managed_by_homebrew;
+    bool updater_started;
+    bool can_check_for_updates;
+    bool automatically_checks;
+} sillicon_sparkle_status_t;
+
+int32_t sillicon_sparkle_init(bool start_updater, bool managed_by_homebrew);
+int32_t sillicon_sparkle_get_status(sillicon_sparkle_status_t* out_status);
+int32_t sillicon_sparkle_check_for_updates(void);
+int32_t sillicon_sparkle_set_auto_checks(bool enabled);
+
 #ifdef __cplusplus
 }
 #endif

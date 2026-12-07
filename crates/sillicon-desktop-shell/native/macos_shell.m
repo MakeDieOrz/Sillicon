@@ -727,7 +727,7 @@ static void sillicon_render_iosurface_to_window(
         _targetWindowId = wid;
         _windowTitle    = [title copy];
         _preferZh       = preferZh;
-        _captureQueue   = dispatch_queue_create("io.github.makedieorz.sillicon.sck", DISPATCH_QUEUE_SERIAL);
+        _captureQueue   = dispatch_queue_create("app.makedie.Sillicon.sck", DISPATCH_QUEUE_SERIAL);
     }
     return self;
 }

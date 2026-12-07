@@ -3,6 +3,7 @@
 mod config;
 mod fonts;
 mod i18n;
+mod local_signing;
 mod session;
 mod theme;
 mod ui;

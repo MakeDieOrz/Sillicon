@@ -15,6 +15,6 @@ chmod +x mac-host/SilliconTouchDriver/build-dext.sh
 ./mac-host/SilliconTouchDriver/build-dext.sh
 ```
 
-Output bundle: `dist/driverkit/io.github.makedieorz.sillicon.touchdriver.dext`.
+Output bundle: `dist/driverkit/app.makedie.Sillicon.touchdriver.dext`.
 
 > **Signing Note**: Compiling and verifying the `.dext` binary requires only Xcode 27.2 (`DriverKit 27.2`). Loading a `.dext` at runtime via `OSSystemExtensionManager` on a Mac additionally requires Apple-issued `com.apple.developer.driverkit` + `com.apple.developer.driverkit.family.hid.device` entitlements in a Developer ID / Development provisioning profile (see `SilliconTouchDriver.entitlements`).

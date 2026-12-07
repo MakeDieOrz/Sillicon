@@ -40,6 +40,7 @@ public enum StandardWindowEnumerator {
         "com.apple.systemuiserver",
         "com.apple.notificationcenterui",
         "com.apple.Spotlight",
+        "app.makedie.Sillicon",
         "io.github.makedieorz.sillicon",
     ]
 

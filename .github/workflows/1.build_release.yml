@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Setup Rust Universal targets
         uses: dtolnay/rust-toolchain@stable
@@ -38,6 +40,12 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Cache Sparkle 2.10.1 framework
+        uses: actions/cache@v5
+        with:
+          path: .cache/sparkle/2.10.1
+          key: sparkle-2.10.1
 
       - name: Cache SilliconAgent SwiftPM build
         uses: actions/cache@v5
@@ -64,10 +72,77 @@ jobs:
 
       - name: Package & verify Universal macOS release
         run: |
-          SILLICON_VERSION="${SILLICON_VERSION}" SILLICON_USE_RSPROXY=0 SILLICON_OFFLINE=0 bash scripts/package-macos.sh
+          SILLICON_VERSION="${SILLICON_VERSION}" SILLICON_USE_RSPROXY=0 SILLICON_OFFLINE=0 SILLICON_LOCAL_SIGN=0 bash scripts/package-macos.sh
           ./dist/macos/Sillicon.app/Contents/MacOS/sillicon --self-test
+          ./dist/macos/Sillicon.app/Contents/MacOS/sillicon-cli --format json local-sign status --app ./dist/macos/Sillicon.app
           cat "./dist/Sillicon_v${SILLICON_VERSION}.dmg.sha256"
           cat "./dist/Sillicon_v${SILLICON_VERSION}.pkg.sha256"
+
+      - name: Sign DMG with Sparkle EdDSA & generate appcast.xml
+        env:
+          SPARKLE_EDDSA_PRIVATE_KEY: ${{ secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${SPARKLE_EDDSA_PRIVATE_KEY:-}" ]; then
+            echo "::notice::SPARKLE_EDDSA_PRIVATE_KEY is not configured; skipping Sparkle EdDSA appcast generation."
+            exit 0
+          fi
+          STAGE_APP="./dist/macos/Sillicon.app"
+          DMG_NAME="Sillicon_v${SILLICON_VERSION}.dmg"
+          DMG_PATH="./dist/${DMG_NAME}"
+          SHORT_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "${STAGE_APP}/Contents/Info.plist")"
+          BUILD_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "${STAGE_APP}/Contents/Info.plist")"
+          PUB_ED_KEY="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "${STAGE_APP}/Contents/Info.plist")"
+          DMG_LEN="$(stat -f%z "${DMG_PATH}")"
+          PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+
+          ED_SIG="$(
+            DMG_PATH="${DMG_PATH}" EXPECTED_PUB="${PUB_ED_KEY}" swift - <<'EOF'
+          import CryptoKit
+          import Foundation
+
+          let seedB64 = (ProcessInfo.processInfo.environment["SPARKLE_EDDSA_PRIVATE_KEY"] ?? "")
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+          guard let seedData = Data(base64Encoded: seedB64),
+                let priv = try? Curve25519.Signing.PrivateKey(rawRepresentation: seedData) else {
+              fputs("error: invalid SPARKLE_EDDSA_PRIVATE_KEY format (expected 32-byte base64 seed)\n", stderr)
+              exit(1)
+          }
+          let actualPubB64 = priv.publicKey.rawRepresentation.base64EncodedString()
+          let expectedPubB64 = (ProcessInfo.processInfo.environment["EXPECTED_PUB"] ?? "")
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+          guard actualPubB64 == expectedPubB64 else {
+              fputs("error: SPARKLE_EDDSA_PRIVATE_KEY does not match SUPublicEDKey in Info.plist\n", stderr)
+              exit(1)
+          }
+          let dmgPath = ProcessInfo.processInfo.environment["DMG_PATH"] ?? ""
+          let dmgData = try Data(contentsOf: URL(fileURLWithPath: dmgPath), options: .mappedIfSafe)
+          let signature = try priv.signature(for: dmgData)
+          guard priv.publicKey.isValidSignature(signature, for: dmgData) else {
+              fputs("error: EdDSA signature self-verification failed\n", stderr)
+              exit(1)
+          }
+          print(signature.base64EncodedString())
+          EOF
+          )"
+
+          cat > ./dist/appcast.xml <<EOF
+          <?xml version="1.0" encoding="utf-8"?>
+          <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <channel>
+              <title>Sillicon Updates</title>
+              <item>
+                <title>Sillicon ${SHORT_VER}</title>
+                <pubDate>${PUB_DATE}</pubDate>
+                <sparkle:version>${BUILD_VER}</sparkle:version>
+                <sparkle:shortVersionString>${SHORT_VER}</sparkle:shortVersionString>
+                <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+                <enclosure url="https://github.com/MakeDieOrz/Sillicon/releases/download/${TAG_NAME}/${DMG_NAME}" length="${DMG_LEN}" type="application/octet-stream" sparkle:edSignature="${ED_SIG}" />
+              </item>
+            </channel>
+          </rss>
+          EOF
 
       - name: Upload macOS release artifacts
         uses: actions/upload-artifact@v7
@@ -78,6 +153,7 @@ jobs:
             dist/Sillicon_v*.dmg.sha256
             dist/Sillicon_v*.pkg
             dist/Sillicon_v*.pkg.sha256
+            dist/appcast*.xml
 
   build-windows:
     name: Build Windows x64 Portable Zip

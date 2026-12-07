@@ -5,9 +5,9 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>io.github.makedieorz.sillicon.touchdriver</string>
+    <string>app.makedie.Sillicon.touchdriver</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.makedieorz.sillicon.touchdriver</string>
+    <string>app.makedie.Sillicon.touchdriver</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
@@ -23,7 +23,7 @@
         <key>SilliconTouchDriver</key>
         <dict>
             <key>CFBundleIdentifier</key>
-            <string>io.github.makedieorz.sillicon.touchdriver</string>
+            <string>app.makedie.Sillicon.touchdriver</string>
             <key>IOClass</key>
             <string>IOUserService</string>
             <key>IOProviderClass</key>
@@ -33,7 +33,7 @@
             <key>IOUserClass</key>
             <string>SilliconTouchDriver</string>
             <key>IOUserServerName</key>
-            <string>io.github.makedieorz.sillicon.touchdriver</string>
+            <string>app.makedie.Sillicon.touchdriver</string>
             <key>UserClientProperties</key>
             <dict>
                 <key>IOClass</key>

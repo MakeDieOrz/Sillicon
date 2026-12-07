@@ -8,7 +8,7 @@
     <true/>
     <key>com.apple.developer.driverkit.userclient-access</key>
     <array>
-        <string>io.github.makedieorz.sillicon.touchdriver</string>
+        <string>app.makedie.Sillicon.touchdriver</string>
     </array>
 </dict>
 </plist>

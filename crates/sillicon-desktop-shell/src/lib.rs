@@ -9,6 +9,7 @@
 //!   table (`HTCLIENT` on toolbar controls vs `HTCAPTION` on blank chrome for native Win11 Snap).
 
 pub mod native_bridge;
+pub mod sparkle;
 
 use core::ffi::c_void;
 

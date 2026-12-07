@@ -41,6 +41,7 @@ apps/sillicon_ui/macos/Pods/
 .env.*
 
 # Packaging & release outputs
+/.cache/
 /dist/
 *.dmg
 *.pkg
