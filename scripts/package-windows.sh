@@ -25,7 +25,7 @@ fi
 cd "$ROOT_DIR"
 
 echo "==> [1/4] Building Windows x86_64 GUI & CLI binaries..."
-RUSTFLAGS="-C link-arg=-static-libgcc" cargo "${CARGO_MIRROR_ARGS[@]}" build \
+RUSTFLAGS="-C link-arg=-static-libgcc" cargo ${CARGO_MIRROR_ARGS[@]+"${CARGO_MIRROR_ARGS[@]}"} build \
   --release --target x86_64-pc-windows-gnu -p sillicon-console --bins
 
 WIN_DIST="$ROOT_DIR/dist/windows/Sillicon-Windows-x64"

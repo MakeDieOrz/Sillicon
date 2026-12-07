@@ -28,8 +28,8 @@ fi
 cd "$ROOT_DIR"
 
 echo "==> [1/5] Building Rust binaries for arm64 & x86_64..."
-cargo "${CARGO_MIRROR_ARGS[@]}" build --release --target aarch64-apple-darwin -p sillicon-console --bins
-cargo "${CARGO_MIRROR_ARGS[@]}" build --release --target x86_64-apple-darwin -p sillicon-console --bins
+cargo ${CARGO_MIRROR_ARGS[@]+"${CARGO_MIRROR_ARGS[@]}"} build --release --target aarch64-apple-darwin -p sillicon-console --bins
+cargo ${CARGO_MIRROR_ARGS[@]+"${CARGO_MIRROR_ARGS[@]}"} build --release --target x86_64-apple-darwin -p sillicon-console --bins
 
 echo "==> [2/5] Building Swift SilliconAgent Universal (arm64 + x86_64)..."
 APP_DIR="$ROOT_DIR/dist/macos/Sillicon.app"
