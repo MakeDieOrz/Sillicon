@@ -45,6 +45,23 @@ static const CLSID SILLICON_CLSID_CMSH264DecoderMFT = {
     {0xb1u, 0x5du, 0x45u, 0x28u, 0x31u, 0xa8u, 0x7du, 0x9du}
 };
 
+/* Define D3D10/D3D11/DXGI IIDs locally for pure-C11 MSVC linking (uuid.lib/dxguid.lib omit them). */
+static const IID SILLICON_IID_ID3D10Multithread = {
+    0x9b7e4e00u, 0x342cu, 0x4106u, {0xa1u, 0x9fu, 0x4fu, 0x27u, 0x04u, 0xf6u, 0x89u, 0xf0u}
+};
+static const IID SILLICON_IID_ID3D11Texture2D = {
+    0x6f15aaf2u, 0xd208u, 0x4e89u, {0x9au, 0xb4u, 0x48u, 0x95u, 0x35u, 0xd3u, 0x4fu, 0x9cu}
+};
+static const IID SILLICON_IID_IDXGIResource = {
+    0x035f3ab4u, 0x482eu, 0x4e50u, {0xb4u, 0x1fu, 0x8au, 0x7fu, 0x8bu, 0xd8u, 0x96u, 0x0bu}
+};
+static const IID SILLICON_IID_IDXGIResource1 = {
+    0x30961379u, 0x4609u, 0x4a41u, {0x99u, 0x8eu, 0x54u, 0xfeu, 0x56u, 0x7eu, 0xe0u, 0xc1u}
+};
+static const IID SILLICON_IID_IDXGIFactory1 = {
+    0x770aae78u, 0xf26fu, 0x4dbau, {0xa8u, 0x29u, 0x25u, 0x3cu, 0x83u, 0xd1u, 0xb3u, 0x87u}
+};
+
 typedef struct sillicon_win_surface_token {
     ID3D11Texture2D* tex;
     HANDLE           shared_handle;
@@ -154,7 +171,7 @@ static void sillicon_mf_init_decoder(sillicon_video_decoder_t* dec) {
     dec->mf_inited = true;
 
     ID3D10Multithread* mt = NULL;
-    if (SUCCEEDED(ID3D11Device_QueryInterface(dec->device, &IID_ID3D10Multithread, (void**)&mt)) &&
+    if (SUCCEEDED(ID3D11Device_QueryInterface(dec->device, &SILLICON_IID_ID3D10Multithread, (void**)&mt)) &&
         mt != NULL) {
         ID3D10Multithread_SetMultithreadProtected(mt, TRUE);
         ID3D10Multithread_Release(mt);
@@ -292,7 +309,7 @@ static sillicon_status_t sillicon_create_exportable_texture(
     HRESULT hr = ID3D11Device_CreateTexture2D(dec->device, &dst_desc, NULL, &tex);
     if (SUCCEEDED(hr) && tex != NULL) {
         IDXGIResource1* res1 = NULL;
-        if (SUCCEEDED(ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIResource1, (void**)&res1)) &&
+        if (SUCCEEDED(ID3D11Texture2D_QueryInterface(tex, &SILLICON_IID_IDXGIResource1, (void**)&res1)) &&
             res1 != NULL) {
             if (SUCCEEDED(IDXGIResource1_CreateSharedHandle(
                     res1, NULL, DXGI_SHARED_RESOURCE_READ, NULL, &handle)) &&
@@ -556,7 +573,7 @@ static void sillicon_mf_drain_outputs(sillicon_video_decoder_t* decoder, uint64_
                     UINT subres = 0;
                     IMFDXGIBuffer_GetSubresourceIndex(dxgi_buf, &subres);
                     if (SUCCEEDED(IMFDXGIBuffer_GetResource(
-                            dxgi_buf, &IID_ID3D11Texture2D, (void**)&dec_tex)) &&
+                            dxgi_buf, &SILLICON_IID_ID3D11Texture2D, (void**)&dec_tex)) &&
                         dec_tex != NULL) {
                         if (sillicon_emit_gpu_texture_copy(decoder, dec_tex, subres, pts_us) ==
                             SILLICON_OK) {
@@ -638,7 +655,7 @@ sillicon_status_t sillicon_codec_probe_hw_caps(sillicon_hw_caps_t* out_caps) {
     out_caps->max_height_px       = 4320u;
 
     IDXGIFactory1* factory = NULL;
-    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&factory)) || factory == NULL) {
+    if (FAILED(CreateDXGIFactory1(&SILLICON_IID_IDXGIFactory1, (void**)&factory)) || factory == NULL) {
         return SILLICON_OK;
     }
 
@@ -883,7 +900,7 @@ sillicon_status_t sillicon_codec_create_synthetic_gpu_surface(
 
     IDXGIResource* dxgi_res = NULL;
     HANDLE shared_handle = NULL;
-    if (SUCCEEDED(ID3D11Texture2D_QueryInterface(tex, &IID_IDXGIResource, (void**)&dxgi_res)) &&
+    if (SUCCEEDED(ID3D11Texture2D_QueryInterface(tex, &SILLICON_IID_IDXGIResource, (void**)&dxgi_res)) &&
         dxgi_res != NULL) {
         IDXGIResource_GetSharedHandle(dxgi_res, &shared_handle);
         IDXGIResource_Release(dxgi_res);

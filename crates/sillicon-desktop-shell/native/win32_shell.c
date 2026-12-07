@@ -61,6 +61,23 @@
 #define SILLICON_MENU_STRIP_HOVER_EDGE_PX  8
 #define SILLICON_MENU_STRIP_CLASS_NAME     L"SilliconMacMenuStrip"
 
+/* Define D3D10/D3D11/DXGI IIDs locally for pure-C11 MSVC linking (uuid.lib/dxguid.lib omit them). */
+static const IID SILLICON_IID_ID3D10Multithread = {
+    0x9b7e4e00u, 0x342cu, 0x4106u, {0xa1u, 0x9fu, 0x4fu, 0x27u, 0x04u, 0xf6u, 0x89u, 0xf0u}
+};
+static const IID SILLICON_IID_IDXGIDevice = {
+    0x54ec77fau, 0x1377u, 0x44e6u, {0x8cu, 0x32u, 0x88u, 0xfdu, 0x5fu, 0x44u, 0xc8u, 0x4cu}
+};
+static const IID SILLICON_IID_IDXGIFactory2 = {
+    0x50c83a1cu, 0xe072u, 0x4c48u, {0x87u, 0xb0u, 0x36u, 0x30u, 0xfau, 0x36u, 0xa6u, 0xd0u}
+};
+static const IID SILLICON_IID_ID3D11Texture2D = {
+    0x6f15aaf2u, 0xd208u, 0x4e89u, {0x9au, 0xb4u, 0x48u, 0x95u, 0x35u, 0xd3u, 0x4fu, 0x9cu}
+};
+static const IID SILLICON_IID_ID3D11Device1 = {
+    0xa04bfb29u, 0x08efu, 0x43d6u, {0xa4u, 0x9cu, 0xa9u, 0xbdu, 0xbdu, 0xcbu, 0xe6u, 0x86u}
+};
+
 static const char* kSilliconHlslVsSrc =
     "cbuffer UvUniforms : register(b0) {\n"
     "    float2 uv_offset;\n"
@@ -998,7 +1015,7 @@ sillicon_shell_ctx_t* sillicon_shell_create(
     }
 
     ID3D10Multithread* mt = NULL;
-    if (SUCCEEDED(ID3D11Device_QueryInterface(ctx->device, &IID_ID3D10Multithread, (void**)&mt)) &&
+    if (SUCCEEDED(ID3D11Device_QueryInterface(ctx->device, &SILLICON_IID_ID3D10Multithread, (void**)&mt)) &&
         mt != NULL) {
         ID3D10Multithread_SetMultithreadProtected(mt, TRUE);
         ID3D10Multithread_Release(mt);
@@ -1006,9 +1023,9 @@ sillicon_shell_ctx_t* sillicon_shell_create(
 
     IDXGIDevice* dxgi_dev = NULL;
     IDXGIAdapter* adapter = NULL;
-    if (SUCCEEDED(ID3D11Device_QueryInterface(ctx->device, &IID_IDXGIDevice, (void**)&dxgi_dev))) {
+    if (SUCCEEDED(ID3D11Device_QueryInterface(ctx->device, &SILLICON_IID_IDXGIDevice, (void**)&dxgi_dev))) {
         if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgi_dev, &adapter))) {
-            IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory2, (void**)&ctx->dxgi_factory);
+            IDXGIAdapter_GetParent(adapter, &SILLICON_IID_IDXGIFactory2, (void**)&ctx->dxgi_factory);
             IDXGIAdapter_Release(adapter);
         }
         IDXGIDevice_Release(dxgi_dev);
@@ -1292,7 +1309,7 @@ int32_t sillicon_shell_upsert_window(
                     ctx->dxgi_factory, (IUnknown*)ctx->device, rec->hwnd, &scd, NULL, NULL, &rec->swapchain)) &&
                 rec->swapchain != NULL) {
                 ID3D11Texture2D* back = NULL;
-                if (SUCCEEDED(IDXGISwapChain1_GetBuffer(rec->swapchain, 0, &IID_ID3D11Texture2D, (void**)&back)) && back != NULL) {
+                if (SUCCEEDED(IDXGISwapChain1_GetBuffer(rec->swapchain, 0, &SILLICON_IID_ID3D11Texture2D, (void**)&back)) && back != NULL) {
                     ID3D11Device_CreateRenderTargetView(ctx->device, (ID3D11Resource*)back, NULL, &rec->rtv);
                     ID3D11Texture2D_Release(back);
                 }
@@ -1382,12 +1399,12 @@ static int32_t sillicon_win_prepare_srvs(
     HRESULT hr = E_FAIL;
     if (native_handle_or_iosurface_id != 0) {
         ID3D11Device1* dev1 = NULL;
-        if (SUCCEEDED(ID3D11Device_QueryInterface(ctx->device, &IID_ID3D11Device1, (void**)&dev1)) &&
+        if (SUCCEEDED(ID3D11Device_QueryInterface(ctx->device, &SILLICON_IID_ID3D11Device1, (void**)&dev1)) &&
             dev1 != NULL) {
             hr = ID3D11Device1_OpenSharedResource1(
                 dev1,
                 (HANDLE)(uintptr_t)native_handle_or_iosurface_id,
-                &IID_ID3D11Texture2D,
+                &SILLICON_IID_ID3D11Texture2D,
                 (void**)&shared_tex);
             ID3D11Device1_Release(dev1);
         }
@@ -1395,7 +1412,7 @@ static int32_t sillicon_win_prepare_srvs(
             hr = ID3D11Device_OpenSharedResource(
                 ctx->device,
                 (HANDLE)(uintptr_t)native_handle_or_iosurface_id,
-                &IID_ID3D11Texture2D,
+                &SILLICON_IID_ID3D11Texture2D,
                 (void**)&shared_tex);
         }
     }
@@ -1532,7 +1549,7 @@ static void sillicon_win_draw_to_window(
 
     if (rec->rtv == NULL) {
         ID3D11Texture2D* back = NULL;
-        if (SUCCEEDED(IDXGISwapChain1_GetBuffer(rec->swapchain, 0, &IID_ID3D11Texture2D, (void**)&back)) && back != NULL) {
+        if (SUCCEEDED(IDXGISwapChain1_GetBuffer(rec->swapchain, 0, &SILLICON_IID_ID3D11Texture2D, (void**)&back)) && back != NULL) {
             ID3D11Device_CreateRenderTargetView(ctx->device, (ID3D11Resource*)back, NULL, &rec->rtv);
             ID3D11Texture2D_Release(back);
         }
