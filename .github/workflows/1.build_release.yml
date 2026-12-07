@@ -1,0 +1,202 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v0.1.0)"
+        required: false
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI: true
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-macos:
+    name: Build macOS Universal (.dmg & .pkg)
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust Universal targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache SilliconAgent SwiftPM build
+        uses: actions/cache@v5
+        with:
+          path: mac-host/SilliconAgent/.build
+          key: spm-release-xcode27-${{ hashFiles('mac-host/SilliconAgent/Package.swift', 'mac-host/SilliconAgent/Sources/**') }}
+          restore-keys: |
+            spm-release-xcode27-
+
+      - name: Resolve version tag
+        shell: bash
+        run: |
+          RAW_TAG="${{ inputs.tag_name }}"
+          if [[ -z "${RAW_TAG}" && "${GITHUB_REF}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if [[ -z "${RAW_TAG}" ]]; then
+            RAW_TAG="v0.1.0"
+          fi
+          RAW_TAG="${RAW_TAG//\//-}"
+          VERSION="${RAW_TAG#v}"
+          echo "TAG_NAME=${RAW_TAG}" >> "$GITHUB_ENV"
+          echo "SILLICON_VERSION=${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Package & verify Universal macOS release
+        run: |
+          SILLICON_VERSION="${SILLICON_VERSION}" SILLICON_USE_RSPROXY=0 SILLICON_OFFLINE=0 bash scripts/package-macos.sh
+          ./dist/macos/Sillicon.app/Contents/MacOS/sillicon --self-test
+          cat "./dist/Sillicon_v${SILLICON_VERSION}.dmg.sha256"
+          cat "./dist/Sillicon_v${SILLICON_VERSION}.pkg.sha256"
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: sillicon-macos
+          path: |
+            dist/Sillicon_v*.dmg
+            dist/Sillicon_v*.dmg.sha256
+            dist/Sillicon_v*.pkg
+            dist/Sillicon_v*.pkg.sha256
+
+  build-windows:
+    name: Build Windows x64 Portable Zip
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version tag
+        shell: pwsh
+        run: |
+          $raw = "${{ inputs.tag_name }}"
+          if ([string]::IsNullOrWhiteSpace($raw) -and $env:GITHUB_REF -like "refs/tags/*") {
+            $raw = $env:GITHUB_REF.Substring("refs/tags/".Length)
+          }
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $raw = "v0.1.0"
+          }
+          $raw = $raw -replace '/', '-'
+          $ver = if ($raw.StartsWith('v') -or $raw.StartsWith('V')) { $raw.Substring(1) } else { $raw }
+          "TAG_NAME=$raw" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "SILLICON_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build Windows x64 Release binaries
+        shell: pwsh
+        run: |
+          cargo build --release -p sillicon-console --bins
+          .\target\release\sillicon.exe --self-test
+
+      - name: Package Windows x64 zip & checksum
+        shell: pwsh
+        run: |
+          $ver = $env:SILLICON_VERSION
+          $stage = "dist\windows\Sillicon-Windows-x64"
+          Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item "target\release\sillicon.exe" "$stage\Sillicon.exe"
+          Copy-Item "target\release\sillicon-cli.exe" "$stage\sillicon-cli.exe"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+
+          $installLines = @(
+            '$ErrorActionPreference = "Stop"',
+            '$InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Sillicon"',
+            'New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null',
+            'Copy-Item -Path (Join-Path $PSScriptRoot "*") -Destination $InstallDir -Recurse -Force',
+            '$WshShell = New-Object -ComObject WScript.Shell',
+            '$StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Sillicon.lnk"',
+            '$Shortcut = $WshShell.CreateShortcut($StartMenu)',
+            '$Shortcut.TargetPath = Join-Path $InstallDir "Sillicon.exe"',
+            '$Shortcut.WorkingDirectory = $InstallDir',
+            '$Shortcut.Description = "Sillicon Remote macOS Coherence Studio"',
+            '$Shortcut.Save()',
+            'Write-Host "Installed Sillicon to $InstallDir and created Start Menu shortcut."'
+          )
+          $installLines | Set-Content -Path "$stage\Install-Sillicon.ps1" -Encoding utf8
+
+          $uninstallLines = @(
+            '$ErrorActionPreference = "SilentlyContinue"',
+            '$InstallDir = Join-Path $env:LOCALAPPDATA "Programs\Sillicon"',
+            '$StartMenu = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Sillicon.lnk"',
+            'Remove-Item -Force $StartMenu',
+            'Remove-Item -Recurse -Force $InstallDir',
+            'Write-Host "Uninstalled Sillicon cleanly."'
+          )
+          $uninstallLines | Set-Content -Path "$stage\Uninstall-Sillicon.ps1" -Encoding utf8
+
+          $readmeLines = @(
+            '# Sillicon for Windows (x86_64)',
+            '',
+            '1. Double-click `Sillicon.exe` directly (portable), or right-click `Install-Sillicon.ps1` -> **Run with PowerShell** to install to `%LOCALAPPDATA%\Programs\Sillicon` with a Start Menu shortcut.',
+            '2. Run `Sillicon.exe --self-test` or `sillicon-cli.exe probe-hw` in PowerShell / Windows Terminal to inspect your GPU vendor & codec negotiation status.'
+          )
+          $readmeLines | Set-Content -Path "$stage\README-Windows.md" -Encoding utf8
+
+          $zipName = "Sillicon_v${ver}_Windows_x64.zip"
+          $zipPath = "dist\$zipName"
+          Remove-Item -Force $zipPath, "${zipPath}.sha256" -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$stage" -DestinationPath $zipPath -CompressionLevel Optimal
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -Path "${zipPath}.sha256" -Encoding ascii
+          Get-Content "${zipPath}.sha256"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: sillicon-windows
+          path: |
+            dist/Sillicon_v*_Windows_x64.zip
+            dist/Sillicon_v*_Windows_x64.zip.sha256
+
+  release:
+    name: Publish Draft GitHub Release
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          (cd release-assets && cat *.sha256 > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create Draft GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            release-assets/*

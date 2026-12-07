@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - ".github/ISSUE_TEMPLATE/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-ci:
+    name: macOS Workspace, SwiftPM & DriverKit
+    runs-on: xcode-27
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Inspect Xcode & Rust toolchains
+        run: |
+          rustc --version
+          cargo --version
+          xcodebuild -version
+          xcrun --sdk driverkit --show-sdk-version
+
+      - name: Cargo check (default & dev-tools, warnings as errors)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --workspace --all-targets
+          cargo check -p sillicon-console --features dev-tools --all-targets
+
+      - name: Run Rust workspace unit tests & E2E self-test
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --workspace
+          cargo run -p sillicon-console --bin sillicon -- --self-test
+
+      - name: Cache SilliconAgent SwiftPM build
+        uses: actions/cache@v5
+        with:
+          path: mac-host/SilliconAgent/.build
+          key: spm-sillicon-agent-xcode27-${{ hashFiles('mac-host/SilliconAgent/Package.swift', 'mac-host/SilliconAgent/Sources/**', 'mac-host/SilliconAgent/Tests/**') }}
+          restore-keys: |
+            spm-sillicon-agent-xcode27-
+
+      - name: Run SilliconAgent SwiftPM tests
+        run: swift test --package-path mac-host/SilliconAgent
+
+      - name: Build HIDDriverKit 27 touch driver
+        run: bash mac-host/SilliconTouchDriver/build-dext.sh
+
+  windows-ci:
+    name: Windows Client Check & Tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (default & dev-tools, warnings as errors)
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo check --workspace --all-targets
+          cargo check -p sillicon-console --features dev-tools --all-targets
+
+      - name: Run Windows workspace unit tests & E2E self-test
+        shell: pwsh
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          cargo test --workspace
+          cargo run -p sillicon-console --bin sillicon -- --self-test

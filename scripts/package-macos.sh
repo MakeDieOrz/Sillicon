@@ -2,23 +2,34 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+RAW_VERSION="${SILLICON_VERSION:-0.1.0}"
+VERSION="${RAW_VERSION#v}"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+if [[ -z "${DEVELOPER_DIR:-}" && "${CI:-false}" != "true" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
+
+DEFAULT_OFFLINE=1
+if [[ "${CI:-false}" == "true" ]]; then
+  DEFAULT_OFFLINE=0
+fi
 
 CARGO_MIRROR_ARGS=()
-if [[ "${SILLICON_USE_RSPROXY:-1}" == "1" ]]; then
+if [[ "${SILLICON_USE_RSPROXY:-${DEFAULT_OFFLINE}}" == "1" ]]; then
   CARGO_MIRROR_ARGS=(
     --config 'source.crates-io.replace-with="rsproxy"'
     --config 'source.rsproxy.registry="sparse+https://rsproxy.cn/index/"'
   )
 fi
+if [[ "${SILLICON_OFFLINE:-${DEFAULT_OFFLINE}}" == "1" ]]; then
+  CARGO_MIRROR_ARGS+=(--offline)
+fi
 
 cd "$ROOT_DIR"
 
 echo "==> [1/5] Building Rust binaries for arm64 & x86_64..."
-cargo "${CARGO_MIRROR_ARGS[@]}" build --release --offline --target aarch64-apple-darwin -p sillicon-console --bins
-cargo "${CARGO_MIRROR_ARGS[@]}" build --release --offline --target x86_64-apple-darwin -p sillicon-console --bins
+cargo "${CARGO_MIRROR_ARGS[@]}" build --release --target aarch64-apple-darwin -p sillicon-console --bins
+cargo "${CARGO_MIRROR_ARGS[@]}" build --release --target x86_64-apple-darwin -p sillicon-console --bins
 
 echo "==> [2/5] Building Swift SilliconAgent Universal (arm64 + x86_64)..."
 APP_DIR="$ROOT_DIR/dist/macos/Sillicon.app"
@@ -110,19 +121,24 @@ mkdir -p "$DMG_STAGING"
 cp -R "$APP_DIR" "$DMG_STAGING/Sillicon.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 
-DMG_OUT="$ROOT_DIR/dist/Sillicon-${VERSION}-macOS-Universal.dmg"
-rm -f "$DMG_OUT"
+DMG_NAME="Sillicon_v${VERSION}.dmg"
+DMG_OUT="$ROOT_DIR/dist/${DMG_NAME}"
+rm -f "$DMG_OUT" "${DMG_OUT}.sha256"
 hdiutil create -volname "Sillicon ${VERSION}" -srcfolder "$DMG_STAGING" -ov -format UDZO "$DMG_OUT"
+hdiutil verify "$DMG_OUT"
 rm -rf "$DMG_STAGING"
+(cd "$ROOT_DIR/dist" && shasum -a 256 "${DMG_NAME}" > "${DMG_NAME}.sha256")
 
-PKG_OUT="$ROOT_DIR/dist/Sillicon-${VERSION}-macOS-Universal.pkg"
-rm -f "$PKG_OUT"
+PKG_NAME="Sillicon_v${VERSION}.pkg"
+PKG_OUT="$ROOT_DIR/dist/${PKG_NAME}"
+rm -f "$PKG_OUT" "${PKG_OUT}.sha256"
 pkgbuild \
   --component "$APP_DIR" \
   --install-location /Applications \
   --identifier "io.github.makedieorz.sillicon" \
   --version "${VERSION}" \
   "$PKG_OUT"
+(cd "$ROOT_DIR/dist" && shasum -a 256 "${PKG_NAME}" > "${PKG_NAME}.sha256")
 
 echo "macOS Universal packaging complete:"
-ls -lh "$DMG_OUT" "$PKG_OUT"
+ls -lh "$DMG_OUT" "${DMG_OUT}.sha256" "$PKG_OUT" "${PKG_OUT}.sha256"

@@ -3,11 +3,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$ROOT_DIR/../.." && pwd)"
-export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+if [[ -z "${DEVELOPER_DIR:-}" && "${CI:-false}" != "true" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
+  export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+fi
 
-SDK_DK="$(xcrun --sdk driverkit27.2 --show-sdk-path)"
-IIG_BIN="$(xcrun --sdk driverkit27.2 --find iig)"
-CLANG_BIN="$(xcrun --sdk driverkit27.2 --find clang++)"
+DK_VERSION="$(xcrun --sdk driverkit --show-sdk-version)"
+SDK_DK="$(xcrun --sdk driverkit --show-sdk-path)"
+IIG_BIN="$(xcrun --sdk driverkit --find iig)"
+CLANG_BIN="$(xcrun --sdk driverkit --find clang++)"
 
 BUILD_DIR="$ROOT_DIR/.build"
 GEN_DIR="$BUILD_DIR/generated"
@@ -17,26 +20,26 @@ DEXT_DIR="$REPO_ROOT/dist/driverkit/io.github.makedieorz.sillicon.touchdriver.de
 rm -rf "$GEN_DIR" "$OBJ_DIR" "$DEXT_DIR"
 mkdir -p "$GEN_DIR" "$OBJ_DIR" "$DEXT_DIR"
 
-echo "==> [1/3] Running DriverKit iig codegen..."
+echo "==> [1/3] Running DriverKit ${DK_VERSION} iig codegen..."
 for iig_file in "$ROOT_DIR/Sources/"*.iig; do
   base="$(basename "$iig_file" .iig)"
   "$IIG_BIN" \
     --def "$iig_file" \
     --header "$GEN_DIR/${base}.h" \
     --impl "$GEN_DIR/${base}.iig.cpp" \
-    --deployment-target "27.2" \
+    --deployment-target "${DK_VERSION}" \
     -- -isysroot "$SDK_DK" -x c++ -std=gnu++20 -D__IIG=1 \
        -F"$SDK_DK/System/DriverKit/System/Library/Frameworks" \
        -I"$ROOT_DIR/include" -I"$ROOT_DIR/Sources"
 done
 
-echo "==> [2/3] Compiling arm64 DriverKit 27.2 objects..."
+echo "==> [2/3] Compiling arm64 DriverKit ${DK_VERSION} objects..."
 COMMON_FLAGS=(
   -std=gnu++20
   -O2
   -Wall
   -Wextra
-  -target arm64-apple-driverkit27.2
+  -target "arm64-apple-driverkit${DK_VERSION}"
   -isysroot "$SDK_DK"
   -I"$GEN_DIR"
   -I"$ROOT_DIR/include"
@@ -53,7 +56,7 @@ done
 
 echo "==> [3/3] Linking io.github.makedieorz.sillicon.touchdriver.dext..."
 "$CLANG_BIN" \
-  -target arm64-apple-driverkit27.2 \
+  -target "arm64-apple-driverkit${DK_VERSION}" \
   -isysroot "$SDK_DK" \
   -framework DriverKit \
   -framework HIDDriverKit \

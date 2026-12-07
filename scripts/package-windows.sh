@@ -2,22 +2,31 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="0.1.0"
+RAW_VERSION="${SILLICON_VERSION:-0.1.0}"
+VERSION="${RAW_VERSION#v}"
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
 
+DEFAULT_OFFLINE=1
+if [[ "${CI:-false}" == "true" ]]; then
+  DEFAULT_OFFLINE=0
+fi
+
 CARGO_MIRROR_ARGS=()
-if [[ "${SILLICON_USE_RSPROXY:-1}" == "1" ]]; then
+if [[ "${SILLICON_USE_RSPROXY:-${DEFAULT_OFFLINE}}" == "1" ]]; then
   CARGO_MIRROR_ARGS=(
     --config 'source.crates-io.replace-with="rsproxy"'
     --config 'source.rsproxy.registry="sparse+https://rsproxy.cn/index/"'
   )
+fi
+if [[ "${SILLICON_OFFLINE:-${DEFAULT_OFFLINE}}" == "1" ]]; then
+  CARGO_MIRROR_ARGS+=(--offline)
 fi
 
 cd "$ROOT_DIR"
 
 echo "==> [1/4] Building Windows x86_64 GUI & CLI binaries..."
 RUSTFLAGS="-C link-arg=-static-libgcc" cargo "${CARGO_MIRROR_ARGS[@]}" build \
-  --release --offline --target x86_64-pc-windows-gnu -p sillicon-console --bins
+  --release --target x86_64-pc-windows-gnu -p sillicon-console --bins
 
 WIN_DIST="$ROOT_DIR/dist/windows/Sillicon-Windows-x64"
 rm -rf "$WIN_DIST"
@@ -78,10 +87,12 @@ cat > "$WIN_DIST/README-Windows.md" <<'MD'
 MD
 
 echo "==> [4/4] Packaging Windows distribution archive..."
-ZIP_OUT="$ROOT_DIR/dist/Sillicon-${VERSION}-Windows-x64.zip"
-rm -f "$ZIP_OUT"
+ZIP_NAME="Sillicon_v${VERSION}_Windows_x64.zip"
+ZIP_OUT="$ROOT_DIR/dist/${ZIP_NAME}"
+rm -f "$ZIP_OUT" "${ZIP_OUT}.sha256"
 (cd "$ROOT_DIR/dist/windows" && zip -qr "$ZIP_OUT" "Sillicon-Windows-x64")
+(cd "$ROOT_DIR/dist" && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
 
 echo "Windows x64 packaging complete:"
-ls -lh "$ZIP_OUT"
+ls -lh "$ZIP_OUT" "${ZIP_OUT}.sha256"
 file "$WIN_DIST/Sillicon.exe"
