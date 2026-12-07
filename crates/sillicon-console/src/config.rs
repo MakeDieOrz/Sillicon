@@ -37,6 +37,7 @@ impl From<PersistedLanguage> for Language {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PersistedThemeMode {
+    FollowSystem,
     ObsidianDark,
     DaylightStudio,
 }
@@ -44,6 +45,7 @@ pub enum PersistedThemeMode {
 impl From<StudioThemeMode> for PersistedThemeMode {
     fn from(value: StudioThemeMode) -> Self {
         match value {
+            StudioThemeMode::FollowSystem => Self::FollowSystem,
             StudioThemeMode::ObsidianDark => Self::ObsidianDark,
             StudioThemeMode::DaylightStudio => Self::DaylightStudio,
         }
@@ -53,10 +55,19 @@ impl From<StudioThemeMode> for PersistedThemeMode {
 impl From<PersistedThemeMode> for StudioThemeMode {
     fn from(value: PersistedThemeMode) -> Self {
         match value {
+            PersistedThemeMode::FollowSystem => Self::FollowSystem,
             PersistedThemeMode::ObsidianDark => Self::ObsidianDark,
             PersistedThemeMode::DaylightStudio => Self::DaylightStudio,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PersistedQualityMode {
+    #[default]
+    Auto,
+    High444,
+    Balanced420,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,6 +150,16 @@ pub struct PersistedConsoleConfig {
     pub audio_enabled: bool,
     #[serde(default)]
     pub headless_virtual_display: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default = "default_true")]
+    pub show_in_menu_bar: bool,
+    #[serde(default)]
+    pub quality_mode: PersistedQualityMode,
+    #[serde(default = "default_true")]
+    pub remap_ctrl_to_cmd_enabled: bool,
+    #[serde(default = "default_true")]
+    pub default_other_apps_remap: bool,
 }
 
 impl Default for PersistedConsoleConfig {
@@ -146,7 +167,7 @@ impl Default for PersistedConsoleConfig {
         Self {
             version: default_version(),
             language: None,
-            theme_mode: None,
+            theme_mode: Some(PersistedThemeMode::FollowSystem),
             profiles: Vec::new(),
             selected_profile_id: None,
             auth_mech: default_auth_mech(),
@@ -160,6 +181,11 @@ impl Default for PersistedConsoleConfig {
             virtual_smb_drive: true,
             audio_enabled: true,
             headless_virtual_display: false,
+            launch_at_login: false,
+            show_in_menu_bar: true,
+            quality_mode: PersistedQualityMode::Auto,
+            remap_ctrl_to_cmd_enabled: true,
+            default_other_apps_remap: true,
         }
     }
 }
@@ -267,6 +293,11 @@ mod tests {
             virtual_smb_drive: false,
             audio_enabled: false,
             headless_virtual_display: true,
+            launch_at_login: true,
+            show_in_menu_bar: false,
+            quality_mode: PersistedQualityMode::High444,
+            remap_ctrl_to_cmd_enabled: true,
+            default_other_apps_remap: false,
         };
 
         cfg.save_to_path(&path).expect("save config atomically");
@@ -288,5 +319,27 @@ mod tests {
         assert!(parsed.virtual_smb_drive);
         assert!(parsed.audio_enabled);
         assert!(!parsed.headless_virtual_display);
+        assert_eq!(parsed.theme_mode, Some(PersistedThemeMode::FollowSystem));
+        assert!(parsed.show_in_menu_bar);
+        assert!(parsed.remap_ctrl_to_cmd_enabled);
+    }
+
+    #[test]
+    fn legacy_v1_config_without_new_fields_deserializes_cleanly() {
+        let legacy = r#"{
+            "version": 1,
+            "language": "ZhCn",
+            "theme_mode": "ObsidianDark",
+            "host_port": 5955,
+            "audio_enabled": false
+        }"#;
+        let parsed: PersistedConsoleConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.language, Some(PersistedLanguage::ZhCn));
+        assert_eq!(parsed.theme_mode, Some(PersistedThemeMode::ObsidianDark));
+        assert_eq!(parsed.host_port, 5955);
+        assert!(!parsed.audio_enabled);
+        assert_eq!(parsed.quality_mode, PersistedQualityMode::Auto);
+        assert!(parsed.remap_ctrl_to_cmd_enabled);
+        assert!(parsed.default_other_apps_remap);
     }
 }

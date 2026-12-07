@@ -15,6 +15,10 @@ path = "src/main.rs"
 name = "sillicon-cli"
 path = "src/bin/sillicon_cli.rs"
 
+[features]
+default = []
+dev-tools = []
+
 [dependencies]
 sillicon-native-codec.workspace = true
 sillicon-proto.workspace = true

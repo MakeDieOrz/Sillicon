@@ -140,6 +140,7 @@ fn detect_macos_physical_lan_iface_and_ipv4() -> Option<(&'static str, Ipv4Addr)
     fallback
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn detect_local_lan_ipv4() -> String {
     #[cfg(target_os = "macos")]
     if let Some((_, ip)) = detect_macos_physical_lan_iface_and_ipv4() {
@@ -249,6 +250,7 @@ pub fn gpu_vendor_display(vendor: sillicon_gpu_vendor_t, lang: crate::i18n::Lang
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn open_macos_privacy_settings(pane: &str) {
     #[cfg(target_os = "macos")]
     {
@@ -269,10 +271,12 @@ pub struct ManagedRemoteWindow {
     pub bounds_pt: RectPt,
     pub fake_minimized: bool,
     pub seamless_spawned: bool,
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub hit_rects: Vec<InteractiveHitRect>,
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
 pub struct WireEventRecord {
     pub seq: u64,
     pub priority: PriorityClass,
@@ -313,6 +317,7 @@ pub struct ConsoleSharedSnapshot {
     pub srtp_packets_received: u64,
     pub srtp_nack_count: u64,
     pub cpu_readback_bytes: u64,
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub active_vram_handle: String,
     pub frame_times_ms: VecDeque<f32>,
     pub wire_log: VecDeque<WireEventRecord>,
@@ -430,6 +435,7 @@ pub fn find_sillicon_agent_binary() -> Option<std::path::PathBuf> {
     candidates.into_iter().flatten().find(|p| p.exists())
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn launch_menu_bar_host(port: u16, pairing_code: &str, spawn_daemon: bool) -> Result<(), String> {
     let bin = find_sillicon_agent_binary()
         .ok_or_else(|| "sillicon-agent binary not found".to_string())?;
@@ -489,6 +495,7 @@ pub struct ConsoleRuntime {
     pub viewport_metrics: ViewportMetrics,
     pub derived_viewport_layout: DerivedViewportLayout,
     pub viewport_debounce_pending: bool,
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub viewport_last_change_ms: u64,
     pub now_sim_ms: u64,
     pub touch_tier: TouchCompatibilityTier,
@@ -499,6 +506,7 @@ pub struct ConsoleRuntime {
     pub audio_enabled: bool,
     pub headless_virtual_display: bool,
     pub bundle_rules: Vec<BundleRemapRule>,
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub next_window_id: u64,
     pub next_wire_sequence: u64,
     host_server_task: Option<tokio::task::JoinHandle<()>>,
@@ -645,6 +653,7 @@ impl ConsoleRuntime {
         self.shared.blocking_lock().clone()
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn regenerate_pairing_code(&mut self) -> String {
         let code = generate_pairing_code();
         if let Ok(mut s) = self.shared.try_lock() {
@@ -832,6 +841,7 @@ impl ConsoleRuntime {
         }
     }
 
+    #[allow(dead_code)]
     pub fn refresh_connected_windows(&mut self) {
         let is_remote = self
             .shared
@@ -1128,6 +1138,7 @@ impl ConsoleRuntime {
     }
 
     /// Starts the real TCP (`0.0.0.0:<port>`) + QUIC (`<port+1>`) + UDP Beacon + Agent stdio host.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn start_host_server(&mut self, port: u16, password: String) {
         self.stop_host_server();
         let shared = self.shared.clone();
@@ -1173,6 +1184,7 @@ impl ConsoleRuntime {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn set_headless_virtual_display(&mut self, enabled: bool) {
         self.headless_virtual_display = enabled;
         let stdin_slot = self.host_agent_stdin.clone();
@@ -1221,6 +1233,7 @@ impl ConsoleRuntime {
         }
     }
 
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub fn add_managed_window(&mut self, bundle_id: &str, title: &str) {
         let wid = self.next_window_id;
         self.next_window_id += 1;
@@ -1281,6 +1294,7 @@ impl ConsoleRuntime {
         ));
     }
 
+    #[allow(dead_code)]
     pub fn request_remote_menu_bar(&mut self, window_id: MacWindowId) {
         if let Ok(mut s) = self.shared.try_lock() {
             s.pending_remote_menu_window_id = Some(window_id);
@@ -1290,6 +1304,7 @@ impl ConsoleRuntime {
         }));
     }
 
+    #[allow(dead_code)]
     pub fn invoke_remote_menu_item(&mut self, window_id: MacWindowId, path: Vec<String>) {
         if path.is_empty() {
             return;
@@ -1300,6 +1315,7 @@ impl ConsoleRuntime {
         }));
     }
 
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub fn spawn_overflow_popup(&mut self, parent_id: MacWindowId) {
         let popup_id = self.next_window_id;
         self.next_window_id += 1;
@@ -1377,6 +1393,7 @@ impl ConsoleRuntime {
         }
     }
 
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub fn trigger_viewport_change(&mut self, metrics: ViewportMetrics) {
         self.now_sim_ms += 20;
         self.viewport_metrics = metrics.clone();
@@ -1450,6 +1467,7 @@ impl ConsoleRuntime {
         });
     }
 
+    #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
     pub fn inject_test_p0_to_p3_burst(&mut self) {
         self.dispatch_bus_message(ControlMessage::P0(P0InputMessage::PointerEvent {
             window_id: 1001,

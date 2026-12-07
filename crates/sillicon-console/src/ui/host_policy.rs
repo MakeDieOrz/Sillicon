@@ -93,7 +93,7 @@ pub fn render_inner_cards(
                 &format!(
                     "{}: {}",
                     if is_zh { "辅助功能" } else { "Accessibility" },
-                    if snap.host_accessibility_trusted { t.perm_granted } else { t.perm_missing }
+                    if snap.host_accessibility_trusted { t.dev_perm_granted } else { t.dev_perm_missing }
                 ),
                 if snap.host_accessibility_trusted { pal.accent_emerald } else { pal.accent_amber },
             );
@@ -102,7 +102,7 @@ pub fn render_inner_cards(
                 &format!(
                     "{}: {}",
                     if is_zh { "屏幕录制" } else { "Screen Recording" },
-                    if snap.host_screen_recording_trusted { t.perm_granted } else { t.perm_missing }
+                    if snap.host_screen_recording_trusted { t.dev_perm_granted } else { t.dev_perm_missing }
                 ),
                 if snap.host_screen_recording_trusted { pal.accent_emerald } else { pal.accent_amber },
             );
