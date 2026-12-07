@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0 OR LicenseRef-Sillicon-Commercial
+
+#ifndef SILLICON_TOUCH_USER_CLIENT_IIG
+#define SILLICON_TOUCH_USER_CLIENT_IIG
+
+#include <DriverKit/IOService.iig>
+#include <DriverKit/IOUserClient.iig>
+
+struct SilliconTouchFrameWire;
+
+class SilliconTouchUserClient : public IOUserClient {
+public:
+    virtual bool init() override;
+    virtual void free() override;
+    virtual kern_return_t Start(IOService* provider) override;
+    virtual kern_return_t Stop(IOService* provider) override;
+
+    virtual kern_return_t ExternalMethod(
+        uint64_t selector,
+        IOUserClientMethodArguments* arguments,
+        const IOUserClientMethodDispatch* dispatch,
+        OSObject* target,
+        void* reference
+    ) override;
+
+    kern_return_t submitTouchFrame(const SilliconTouchFrameWire* frame) LOCALONLY;
+};
+
+#endif /* SILLICON_TOUCH_USER_CLIENT_IIG */
