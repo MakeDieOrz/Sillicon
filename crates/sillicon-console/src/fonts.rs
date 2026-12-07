@@ -152,6 +152,12 @@ pub fn install_cjk_fonts(ctx: &egui::Context) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn validate_cjk_font_rejects_empty_and_invalid_bytes() {
+        assert!(!validate_cjk_font(&[], 0));
+        assert!(!validate_cjk_font(b"not-a-font", 0));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn cjk_font_loads_and_renders_chinese_without_tofu() {
