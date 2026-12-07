@@ -982,7 +982,7 @@ fn render_mac_host_share_page(
                                     UiIcon::Refresh,
                                     false,
                                     false,
-                                    t.tooltip_regen_code,
+                                    t.tooltip_refresh_perms,
                                 )
                                 .clicked()
                                 {

@@ -203,6 +203,8 @@ pub struct I18n {
     #[cfg(target_os = "macos")]
     pub tooltip_regen_code: &'static str,
     #[cfg(target_os = "macos")]
+    pub tooltip_refresh_perms: &'static str,
+    #[cfg(target_os = "macos")]
     pub share_touch_section: &'static str,
 
     // Dev-tools only strings (not compiled in release builds)
@@ -424,6 +426,8 @@ const ZH_CN_MAC: I18n = I18n {
     tooltip_copy_code: "拷贝",
     #[cfg(target_os = "macos")]
     tooltip_regen_code: "重新生成",
+    #[cfg(target_os = "macos")]
+    tooltip_refresh_perms: "刷新",
     #[cfg(target_os = "macos")]
     share_touch_section: "触控与高级",
 
@@ -662,6 +666,8 @@ const EN_US_MAC: I18n = I18n {
     tooltip_copy_code: "Copy",
     #[cfg(target_os = "macos")]
     tooltip_regen_code: "Regenerate",
+    #[cfg(target_os = "macos")]
+    tooltip_refresh_perms: "Refresh",
     #[cfg(target_os = "macos")]
     share_touch_section: "Touch & Advanced",
 
