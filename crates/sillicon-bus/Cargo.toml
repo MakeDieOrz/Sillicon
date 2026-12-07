@@ -1,0 +1,23 @@
+[package]
+name = "sillicon-bus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-connection quinn QUIC multiplexed control bus with P0~P3 priority streams"
+
+[dependencies]
+sillicon-wm.workspace = true
+bitflags.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
