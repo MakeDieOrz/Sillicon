@@ -1,0 +1,49 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# C / Objective-C build artifacts
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.pdb
+*.dSYM/
+
+# macOS / Swift / Xcode
+.DS_Store
+.build/
+.swiftpm/
+xcuserdata/
+DerivedData/
+*.xcodeproj/project.xcworkspace/
+*.xcworkspace/xcuserdata/
+
+# Flutter / Dart (apps/sillicon_ui)
+apps/sillicon_ui/.dart_tool/
+apps/sillicon_ui/.flutter-plugins
+apps/sillicon_ui/.flutter-plugins-dependencies
+apps/sillicon_ui/build/
+apps/sillicon_ui/ios/Pods/
+apps/sillicon_ui/macos/Pods/
+
+# IDE & Agent scratch
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*.swo
+.env
+.env.*
+
+# Packaging & release outputs
+/dist/
+*.dmg
+*.pkg
+*.dext/
+*.exe
+*.zip
