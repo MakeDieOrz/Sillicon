@@ -1456,6 +1456,32 @@ int32_t sillicon_shell_show_native_menu(
     return 0;
 }
 
+int32_t sillicon_shell_configure_menu_strip(
+    sillicon_shell_ctx_t* ctx,
+    uint64_t              window_id,
+    const char*           app_name_utf8,
+    const char*           source_host_utf8,
+    bool                  remap_ctrl_to_cmd,
+    const char*           menu_json_utf8
+) {
+    (void)window_id;
+    (void)app_name_utf8;
+    (void)source_host_utf8;
+    (void)remap_ctrl_to_cmd;
+    (void)menu_json_utf8;
+    return ctx == NULL ? -1 : 0;
+}
+
+int32_t sillicon_shell_set_menu_strip_visible(
+    sillicon_shell_ctx_t* ctx,
+    uint64_t              window_id,
+    bool                  visible
+) {
+    (void)window_id;
+    (void)visible;
+    return ctx == NULL ? -1 : 0;
+}
+
 int32_t sillicon_clipboard_poll(
     uint64_t* inout_seq,
     uint8_t** out_utf8,

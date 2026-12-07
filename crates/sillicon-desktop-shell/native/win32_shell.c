@@ -36,15 +36,30 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1
+#define DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 19
+#endif
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE
 #define DWMWA_WINDOW_CORNER_PREFERENCE 33
 #endif
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define DWMWA_SYSTEMBACKDROP_TYPE 38
+#endif
 #ifndef DWMWCP_ROUND
 #define DWMWCP_ROUND 2
 #endif
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
+
+#define SILLICON_MAX_TOP_MENUS             24
+#define SILLICON_MENU_STRIP_HEIGHT_PX      40
+#define SILLICON_MENU_STRIP_DOCK_GAP_PX    6
+#define SILLICON_MENU_STRIP_HOVER_EDGE_PX  8
+#define SILLICON_MENU_STRIP_CLASS_NAME     L"SilliconMacMenuStrip"
 
 static const char* kSilliconHlslVsSrc =
     "cbuffer UvUniforms : register(b0) {\n"
@@ -103,6 +118,14 @@ typedef struct sillicon_hlsl_uniforms {
     float swapchain_size_px[2];
 } sillicon_hlsl_uniforms_t;
 
+typedef struct sillicon_win32_top_menu {
+    wchar_t title[64];
+    char*   title_utf8;
+    char*   children_json;
+    bool    enabled;
+    RECT    item_rect;
+} sillicon_win32_top_menu_t;
+
 typedef struct sillicon_win32_window {
     uint64_t                 window_id;
     uint32_t                 virtual_display_id;
@@ -132,6 +155,26 @@ typedef struct sillicon_win32_window {
     float                    ime_y_norm;
     float                    ime_h_norm;
     bool                     ime_caret_valid;
+    /* Windows 11 Fluent 2 floating Acrylic Mac Menu Strip state */
+    HWND                     menu_strip_hwnd;
+    bool                     menu_strip_visible;
+    bool                     menu_strip_acrylic_active;
+    bool                     menu_strip_dark_theme;
+    bool                     menu_strip_pending_fetch;
+    bool                     menu_strip_popup_open;
+    bool                     menu_strip_remap_ctrl_to_cmd;
+    bool                     menu_strip_remap_explicit;
+    bool                     menu_strip_app_name_explicit;
+    bool                     alt_tap_candidate;
+    bool                     strip_mouse_tracking;
+    int                      hovered_menu_index;
+    int                      active_menu_index;
+    int                      menu_strip_width_px;
+    wchar_t                  menu_strip_app_name[128];
+    wchar_t                  menu_strip_source_host[128];
+    char*                    menu_strip_json;
+    sillicon_win32_top_menu_t top_menus[SILLICON_MAX_TOP_MENUS];
+    int                      top_menu_count;
     struct sillicon_shell_ctx* ctx;
     struct sillicon_win32_window* next;
 } sillicon_win32_window_t;
@@ -206,8 +249,21 @@ struct sillicon_shell_ctx {
     ID3D11RasterizerState*    raster_state;
     sillicon_win32_window_t*  head;
     bool                      class_registered;
+    bool                      menu_strip_class_registered;
     bool                      quit_requested;
 };
+
+/* Forward declarations for Windows 11 Fluent 2 DWM polish & Acrylic Mac Menu Strip */
+static bool sillicon_win32_is_dark_theme(void);
+static bool sillicon_win32_apply_dwm_polish(HWND hwnd, bool is_dark, bool enable_acrylic);
+static bool sillicon_win32_is_terminal_bundle_id(const char* text);
+static void sillicon_win32_show_menu_strip(sillicon_win32_window_t* rec, bool request_if_empty);
+static void sillicon_win32_hide_menu_strip(sillicon_win32_window_t* rec);
+static void sillicon_win32_reposition_menu_strip(sillicon_win32_window_t* rec);
+static void sillicon_win32_refresh_window_theme(sillicon_win32_window_t* rec);
+static void sillicon_win32_destroy_menu_strip(sillicon_win32_window_t* rec);
+static void sillicon_win32_menu_strip_update_json(sillicon_win32_window_t* rec, const char* json_utf8);
+static LRESULT CALLBACK sillicon_menu_strip_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 
 static uint16_t sillicon_win_vk_to_hid(WPARAM vk, LPARAM lparam) {
     if (vk >= 'A' && vk <= 'Z') return (uint16_t)(0x04 + (vk - 'A'));
@@ -383,6 +439,13 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             EndPaint(hwnd, &ps);
             return 0;
         }
+        case WM_SETTINGCHANGE: {
+            if (rec != NULL && !rec->is_popup &&
+                (lparam == 0 || wcscmp((const wchar_t*)lparam, L"ImmersiveColorSet") == 0)) {
+                sillicon_win32_refresh_window_theme(rec);
+            }
+            break;
+        }
         case WM_DPICHANGED: {
             const RECT* suggested = (const RECT*)lparam;
             if (suggested != NULL) {
@@ -395,7 +458,27 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                     suggested->bottom - suggested->top,
                     SWP_NOZORDER | SWP_NOACTIVATE);
             }
+            if (rec != NULL && rec->menu_strip_visible) {
+                sillicon_win32_reposition_menu_strip(rec);
+            }
             return 0;
+        }
+        case WM_MOVE:
+        case WM_MOVING: {
+            if (rec != NULL && rec->menu_strip_visible) {
+                sillicon_win32_reposition_menu_strip(rec);
+            }
+            break;
+        }
+        case WM_WINDOWPOSCHANGED: {
+            if (rec != NULL && rec->menu_strip_visible) {
+                if (IsIconic(hwnd) || !IsWindowVisible(hwnd)) {
+                    sillicon_win32_hide_menu_strip(rec);
+                } else {
+                    sillicon_win32_reposition_menu_strip(rec);
+                }
+            }
+            break;
         }
         case WM_NCCALCSIZE: {
             if (wparam == TRUE && rec != NULL && rec->is_popup) {
@@ -420,6 +503,10 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             break;
         }
         case WM_SIZE: {
+            if (rec != NULL && wparam == SIZE_MINIMIZED) {
+                sillicon_win32_hide_menu_strip(rec);
+                return 0;
+            }
             if (rec != NULL && rec->ctx != NULL && wparam != SIZE_MINIMIZED) {
                 UINT cw = LOWORD(lparam);
                 UINT ch = HIWORD(lparam);
@@ -438,6 +525,9 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                     }
                 }
                 update_video_viewport(rec);
+                if (rec->menu_strip_visible) {
+                    sillicon_win32_reposition_menu_strip(rec);
+                }
                 if (rec->ctx->resize_cb != NULL) {
                     UINT dpi = GetDpiForWindow(hwnd);
                     float scale = (dpi > 0) ? ((float)dpi / 96.0f) : 1.0f;
@@ -450,7 +540,29 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             }
             return 0;
         }
+        case WM_NCMOUSEMOVE: {
+            if (rec != NULL && !rec->is_popup && GetForegroundWindow() == hwnd) {
+                RECT wr;
+                if (GetWindowRect(hwnd, &wr)) {
+                    UINT dpi = GetDpiForWindow(hwnd);
+                    int edge_px = MulDiv(SILLICON_MENU_STRIP_HOVER_EDGE_PX, (int)(dpi > 0 ? dpi : 96u), 96);
+                    int sy = GET_Y_LPARAM(lparam);
+                    if (sy >= wr.top && sy <= wr.top + edge_px) {
+                        sillicon_win32_show_menu_strip(rec, true);
+                    }
+                }
+            }
+            break;
+        }
         case WM_MOUSEMOVE: {
+            if (rec != NULL && !rec->is_popup && GetForegroundWindow() == hwnd) {
+                UINT dpi = GetDpiForWindow(hwnd);
+                int edge_px = MulDiv(SILLICON_MENU_STRIP_HOVER_EDGE_PX, (int)(dpi > 0 ? dpi : 96u), 96);
+                int cy = GET_Y_LPARAM(lparam);
+                if (cy >= 0 && cy <= edge_px) {
+                    sillicon_win32_show_menu_strip(rec, true);
+                }
+            }
             uint8_t btn_mask = ((wparam & MK_LBUTTON) ? 1u : 0u) |
                                ((wparam & MK_RBUTTON) ? 2u : 0u) |
                                ((wparam & MK_MBUTTON) ? 4u : 0u);
@@ -461,6 +573,10 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_LBUTTONDBLCLK: {
             SetFocus(hwnd);
             if (rec != NULL) {
+                rec->alt_tap_candidate = false;
+                if (rec->menu_strip_visible && !rec->menu_strip_popup_open) {
+                    sillicon_win32_hide_menu_strip(rec);
+                }
                 if (rec->pressed_buttons_mask == 0) {
                     SetCapture(hwnd);
                 }
@@ -483,6 +599,10 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_RBUTTONDBLCLK: {
             SetFocus(hwnd);
             if (rec != NULL) {
+                rec->alt_tap_candidate = false;
+                if (rec->menu_strip_visible && !rec->menu_strip_popup_open) {
+                    sillicon_win32_hide_menu_strip(rec);
+                }
                 if (rec->pressed_buttons_mask == 0) {
                     SetCapture(hwnd);
                 }
@@ -505,6 +625,10 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_MBUTTONDBLCLK: {
             SetFocus(hwnd);
             if (rec != NULL) {
+                rec->alt_tap_candidate = false;
+                if (rec->menu_strip_visible && !rec->menu_strip_popup_open) {
+                    sillicon_win32_hide_menu_strip(rec);
+                }
                 if (rec->pressed_buttons_mask == 0) {
                     SetCapture(hwnd);
                 }
@@ -545,8 +669,23 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             }
             return 0;
         }
+        case WM_ACTIVATE: {
+            if (rec != NULL && LOWORD(wparam) == WA_INACTIVE) {
+                rec->alt_tap_candidate = false;
+                HWND next_hwnd = (HWND)lparam;
+                if (next_hwnd != rec->menu_strip_hwnd && !rec->menu_strip_popup_open) {
+                    sillicon_win32_hide_menu_strip(rec);
+                }
+            }
+            break;
+        }
         case WM_KILLFOCUS: {
             if (rec != NULL) {
+                rec->alt_tap_candidate = false;
+                HWND next_focus = (HWND)wparam;
+                if (next_focus != rec->menu_strip_hwnd && !rec->menu_strip_popup_open) {
+                    sillicon_win32_hide_menu_strip(rec);
+                }
                 rec->pending_high_surrogate = 0;
                 memset(rec->shortcut_key_sent, 0, sizeof(rec->shortcut_key_sent));
                 if (rec->pressed_buttons_mask != 0) {
@@ -620,8 +759,19 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             return 0;
         }
         case WM_SYSKEYDOWN:
+            if (rec != NULL && !rec->is_popup) {
+                if (wparam == VK_MENU) {
+                    bool is_repeat = (lparam & (1LL << 30)) != 0;
+                    if (!is_repeat) {
+                        rec->alt_tap_candidate = true;
+                    }
+                } else {
+                    rec->alt_tap_candidate = false;
+                }
+            }
             if ((GetKeyState(VK_MENU) & 0x8000) != 0 && (wparam == 'M' || wparam == 'm')) {
                 if (rec != NULL && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
+                    rec->menu_strip_pending_fetch = true;
                     rec->ctx->input_cb(
                         rec->ctx->user_ctx, rec->window_id, SILLICON_INPUT_MENU_REQUEST,
                         0.0f, 0.0f, 0, 0.0f, 0.0f, 0, NULL);
@@ -633,6 +783,14 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
             }
             /* fallthrough */
         case WM_KEYDOWN: {
+            if (rec != NULL && wparam != VK_MENU) {
+                rec->alt_tap_candidate = false;
+            }
+            if (msg == WM_KEYDOWN && wparam == VK_ESCAPE &&
+                rec != NULL && rec->menu_strip_visible && !rec->menu_strip_popup_open) {
+                sillicon_win32_hide_menu_strip(rec);
+                return 0;
+            }
             if (rec != NULL && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
                 uint16_t hid = sillicon_win_vk_to_hid(wparam, lparam);
                 bool is_repeat = (lparam & (1LL << 30)) != 0;
@@ -658,6 +816,11 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         }
         case WM_SYSKEYUP:
         case WM_KEYUP: {
+            bool trigger_alt_tap = false;
+            if (rec != NULL && !rec->is_popup && wparam == VK_MENU && rec->alt_tap_candidate) {
+                rec->alt_tap_candidate = false;
+                trigger_alt_tap = true;
+            }
             if (rec != NULL && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
                 uint16_t hid = sillicon_win_vk_to_hid(wparam, lparam);
                 if (sillicon_win_vk_is_printable(wparam)) {
@@ -675,6 +838,14 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
                         0.0f, 0.0f, 0, 0.0f, 0.0f, hid, NULL);
                 }
             }
+            if (trigger_alt_tap) {
+                if (rec->menu_strip_visible) {
+                    sillicon_win32_hide_menu_strip(rec);
+                } else {
+                    sillicon_win32_show_menu_strip(rec, true);
+                }
+                return 0;
+            }
             if (msg == WM_SYSKEYUP) {
                 return 0;
             }
@@ -690,6 +861,7 @@ static LRESULT CALLBACK sillicon_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
         case WM_SYSCOMMAND: {
             if (((UINT)wparam & 0xFFF0u) == IDM_SILLICON_MAC_MENU) {
                 if (rec != NULL && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
+                    rec->menu_strip_pending_fetch = true;
                     rec->ctx->input_cb(
                         rec->ctx->user_ctx, rec->window_id, SILLICON_INPUT_MENU_REQUEST,
                         0.0f, 0.0f, 0, 0.0f, 0.0f, 0, NULL);
@@ -901,6 +1073,18 @@ sillicon_shell_ctx_t* sillicon_shell_create(
         ctx->class_registered = true;
     }
 
+    WNDCLASSEXW strip_wc;
+    memset(&strip_wc, 0, sizeof(strip_wc));
+    strip_wc.cbSize        = sizeof(strip_wc);
+    strip_wc.style         = CS_HREDRAW | CS_VREDRAW;
+    strip_wc.lpfnWndProc   = sillicon_menu_strip_wndproc;
+    strip_wc.hInstance     = GetModuleHandleW(NULL);
+    strip_wc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
+    strip_wc.lpszClassName = SILLICON_MENU_STRIP_CLASS_NAME;
+    if (RegisterClassExW(&strip_wc) != 0) {
+        ctx->menu_strip_class_registered = true;
+    }
+
     return ctx;
 }
 
@@ -911,6 +1095,7 @@ void sillicon_shell_destroy(sillicon_shell_ctx_t* ctx) {
     sillicon_win32_window_t* cur = ctx->head;
     while (cur != NULL) {
         sillicon_win32_window_t* next = cur->next;
+        sillicon_win32_destroy_menu_strip(cur);
         if (cur->rtv != NULL) ID3D11RenderTargetView_Release(cur->rtv);
         if (cur->swapchain != NULL) IDXGISwapChain1_Release(cur->swapchain);
         if (cur->hwnd != NULL) DestroyWindow(cur->hwnd);
@@ -969,9 +1154,13 @@ int32_t sillicon_shell_upsert_window(
     if (rec == NULL) {
         rec = (sillicon_win32_window_t*)calloc(1, sizeof(*rec));
         if (rec == NULL) return -1;
-        rec->window_id      = window_id;
-        rec->ctx            = ctx;
-        rec->current_cursor = LoadCursorW(NULL, IDC_ARROW);
+        rec->window_id                    = window_id;
+        rec->ctx                          = ctx;
+        rec->current_cursor               = LoadCursorW(NULL, IDC_ARROW);
+        rec->hovered_menu_index           = -1;
+        rec->active_menu_index            = -1;
+        rec->menu_strip_remap_ctrl_to_cmd = !sillicon_win32_is_terminal_bundle_id(app_user_model_id_utf8);
+        wcsncpy(rec->menu_strip_source_host, L"Mac", 127);
 
         DWORD style = is_overflow_popup ? (WS_POPUP | WS_THICKFRAME) : WS_OVERLAPPEDWINDOW;
         DWORD ex_style = is_overflow_popup ? (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW)
@@ -1044,6 +1233,8 @@ int32_t sillicon_shell_upsert_window(
         if (title_utf8 != NULL) {
             MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, wtitle, 256);
         }
+        wcsncpy(rec->menu_strip_app_name, wtitle, 127);
+        rec->menu_strip_app_name[127] = L'\0';
 
         rec->hwnd = CreateWindowExW(
             ex_style,
@@ -1072,10 +1263,9 @@ int32_t sillicon_shell_upsert_window(
             }
         }
 
-        BOOL dark_mode = TRUE;
-        DwmSetWindowAttribute(rec->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
-        DWORD corner = DWMWCP_ROUND;
-        DwmSetWindowAttribute(rec->hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+        bool is_dark = sillicon_win32_is_dark_theme();
+        rec->menu_strip_dark_theme = is_dark;
+        sillicon_win32_apply_dwm_polish(rec->hwnd, is_dark, false);
         apply_app_user_model_id(rec->hwnd, app_user_model_id_utf8);
 
         if (ctx->dxgi_factory != NULL) {
@@ -1138,6 +1328,7 @@ int32_t sillicon_shell_upsert_window(
     rec->is_popup       = is_overflow_popup;
 
     if (fake_minimized_keepalive) {
+        sillicon_win32_hide_menu_strip(rec);
         ShowWindow(rec->hwnd, SW_HIDE);
     } else if (is_overflow_popup) {
         ShowWindow(rec->hwnd, SW_SHOWNOACTIVATE);
@@ -1154,6 +1345,7 @@ int32_t sillicon_shell_close_window(sillicon_shell_ctx_t* ctx, uint64_t window_i
         if ((*pp)->window_id == window_id) {
             sillicon_win32_window_t* victim = *pp;
             *pp = victim->next;
+            sillicon_win32_destroy_menu_strip(victim);
             if (victim->rtv) ID3D11RenderTargetView_Release(victim->rtv);
             if (victim->swapchain) IDXGISwapChain1_Release(victim->swapchain);
             if (victim->hwnd) DestroyWindow(victim->hwnd);
@@ -1510,6 +1702,14 @@ int32_t sillicon_shell_set_window_title(
     wchar_t wtitle[256] = {0};
     if (MultiByteToWideChar(CP_UTF8, 0, title_utf8, -1, wtitle, 256) > 0) {
         SetWindowTextW(rec->hwnd, wtitle);
+        if (!rec->menu_strip_app_name_explicit) {
+            wcsncpy(rec->menu_strip_app_name, wtitle, 127);
+            rec->menu_strip_app_name[127] = L'\0';
+            if (rec->menu_strip_visible && rec->menu_strip_hwnd != NULL) {
+                sillicon_win32_reposition_menu_strip(rec);
+                InvalidateRect(rec->menu_strip_hwnd, NULL, FALSE);
+            }
+        }
     }
     return 0;
 }
@@ -1745,11 +1945,271 @@ static void sillicon_json_skip_value(const char** p) {
     }
 }
 
+static bool sillicon_win32_is_dark_theme(void) {
+    HKEY key = NULL;
+    LONG status = RegOpenKeyExW(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+        0,
+        KEY_READ,
+        &key);
+    if (status != ERROR_SUCCESS || key == NULL) {
+        return false;
+    }
+    DWORD value = 1;
+    DWORD type = 0;
+    DWORD size = sizeof(value);
+    status = RegQueryValueExW(
+        key,
+        L"AppsUseLightTheme",
+        NULL,
+        &type,
+        (LPBYTE)&value,
+        &size);
+    RegCloseKey(key);
+    if (status == ERROR_SUCCESS && type == REG_DWORD) {
+        return value == 0;
+    }
+    return false;
+}
+
+static bool sillicon_win32_apply_dwm_polish(HWND hwnd, bool is_dark, bool enable_acrylic) {
+    if (hwnd == NULL) {
+        return false;
+    }
+    BOOL dark_mode = is_dark ? TRUE : FALSE;
+    HRESULT hr_dark = DwmSetWindowAttribute(
+        hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark_mode, sizeof(dark_mode));
+    if (FAILED(hr_dark)) {
+        DwmSetWindowAttribute(
+            hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, &dark_mode, sizeof(dark_mode));
+    }
+
+    DWORD corner = DWMWCP_ROUND;
+    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+
+    if (!enable_acrylic) {
+        return false;
+    }
+
+    DWORD backdrop = DWMSBT_TRANSIENTWINDOW;
+    HRESULT hr_backdrop = DwmSetWindowAttribute(
+        hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+    if (SUCCEEDED(hr_backdrop)) {
+        MARGINS margins = {-1, -1, -1, -1};
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        return true;
+    }
+    return false;
+}
+
+static bool sillicon_ascii_strcasestr(const char* haystack, const char* needle) {
+    if (haystack == NULL || needle == NULL || needle[0] == '\0') {
+        return false;
+    }
+    size_t nlen = strlen(needle);
+    for (const char* p = haystack; *p != '\0'; ++p) {
+        size_t i = 0;
+        while (i < nlen && p[i] != '\0') {
+            char a = p[i];
+            char b = needle[i];
+            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+            if (a != b) break;
+            ++i;
+        }
+        if (i == nlen) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool sillicon_win32_is_terminal_bundle_id(const char* text) {
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    return sillicon_ascii_strcasestr(text, "com.apple.terminal") ||
+           sillicon_ascii_strcasestr(text, "com.googlecode.iterm2") ||
+           sillicon_ascii_strcasestr(text, "dev.warp.warp-stable") ||
+           sillicon_ascii_strcasestr(text, "net.kovidgoyal.kitty") ||
+           sillicon_ascii_strcasestr(text, "com.github.wez.wezterm");
+}
+
+static bool sillicon_token_ieq(const char* s, size_t len, const char* lit) {
+    size_t llen = strlen(lit);
+    if (len != llen) {
+        return false;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        char a = s[i];
+        char b = lit[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
+static void sillicon_append_part(char* out, size_t out_cap, size_t* pos, const char* part) {
+    if (part == NULL || part[0] == '\0' || *pos + 1u >= out_cap) {
+        return;
+    }
+    if (*pos > 0u) {
+        out[(*pos)++] = '+';
+    }
+    size_t len = strlen(part);
+    if (*pos + len >= out_cap) {
+        len = (out_cap - 1u) - *pos;
+    }
+    if (len > 0u) {
+        memcpy(out + *pos, part, len);
+        *pos += len;
+    }
+    out[*pos] = '\0';
+}
+
+static void sillicon_win32_format_mapped_shortcut(
+    const char* mac_shortcut,
+    bool        remap_ctrl_to_cmd,
+    char*       out,
+    size_t      out_cap
+) {
+    if (out == NULL || out_cap == 0u) {
+        return;
+    }
+    out[0] = '\0';
+    if (mac_shortcut == NULL) {
+        return;
+    }
+    const char* p = mac_shortcut;
+    while (*p == ' ' || *p == '\t') ++p;
+    size_t total_len = strlen(p);
+    while (total_len > 0u && (p[total_len - 1u] == ' ' || p[total_len - 1u] == '\t')) {
+        --total_len;
+    }
+    if (total_len == 0u) {
+        return;
+    }
+
+    bool has_cmd   = false;
+    bool has_ctrl  = false;
+    bool has_opt   = false;
+    bool has_shift = false;
+
+    const char* end = p + total_len;
+    char key_buf[64];
+    key_buf[0] = '\0';
+
+    /* Strip leading Unicode modifier glyphs (⌘ ⌃ ⌥ ⇧) and whitespace */
+    while (p < end) {
+        if (*p == ' ' || *p == '\t') {
+            ++p;
+            continue;
+        }
+        if ((size_t)(end - p) >= 3u && (unsigned char)p[0] == 0xE2u) {
+            unsigned char b1 = (unsigned char)p[1];
+            unsigned char b2 = (unsigned char)p[2];
+            if (b1 == 0x8Cu && b2 == 0x98u) { has_cmd = true; p += 3; continue; }   /* ⌘ */
+            if (b1 == 0x8Cu && b2 == 0x83u) { has_ctrl = true; p += 3; continue; }  /* ⌃ */
+            if (b1 == 0x8Cu && b2 == 0xA5u) { has_opt = true; p += 3; continue; }   /* ⌥ */
+            if (b1 == 0x87u && b2 == 0xA7u) { has_shift = true; p += 3; continue; } /* ⇧ */
+        }
+        break;
+    }
+
+    /* Also parse optional text modifier prefixes separated by '+' or '-' (e.g. Cmd+Shift+Z) */
+    while (p < end) {
+        const char* plus = NULL;
+        for (const char* q = p; q < end; ++q) {
+            if (*q == '+') {
+                plus = q;
+                break;
+            }
+        }
+        if (plus == NULL || plus == p) {
+            break;
+        }
+        const char* ts = p;
+        const char* te = plus;
+        while (ts < te && (*ts == ' ' || *ts == '\t')) ++ts;
+        while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) --te;
+        size_t tlen = (size_t)(te - ts);
+
+        if (sillicon_token_ieq(ts, tlen, "cmd") || sillicon_token_ieq(ts, tlen, "command") ||
+            sillicon_token_ieq(ts, tlen, "meta") || sillicon_token_ieq(ts, tlen, "super") ||
+            sillicon_token_ieq(ts, tlen, "win")) {
+            has_cmd = true;
+            p = plus + 1;
+        } else if (sillicon_token_ieq(ts, tlen, "ctrl") || sillicon_token_ieq(ts, tlen, "control")) {
+            has_ctrl = true;
+            p = plus + 1;
+        } else if (sillicon_token_ieq(ts, tlen, "opt") || sillicon_token_ieq(ts, tlen, "option") ||
+                   sillicon_token_ieq(ts, tlen, "alt")) {
+            has_opt = true;
+            p = plus + 1;
+        } else if (sillicon_token_ieq(ts, tlen, "shift")) {
+            has_shift = true;
+            p = plus + 1;
+        } else {
+            break;
+        }
+        while (p < end && (*p == ' ' || *p == '\t')) ++p;
+    }
+
+    size_t klen = (size_t)(end - p);
+    if (klen == 3u && (unsigned char)p[0] == 0xE2u) {
+        unsigned char b1 = (unsigned char)p[1];
+        unsigned char b2 = (unsigned char)p[2];
+        if (b1 == 0x8Cu && b2 == 0xABu) snprintf(key_buf, sizeof(key_buf), "Backspace");       /* ⌫ */
+        else if (b1 == 0x8Cu && b2 == 0xA6u) snprintf(key_buf, sizeof(key_buf), "Del");        /* ⌦ */
+        else if (b1 == 0x86u && b2 == 0xA9u) snprintf(key_buf, sizeof(key_buf), "Enter");      /* ↩ */
+        else if (b1 == 0x8Fu && b2 == 0x8Eu) snprintf(key_buf, sizeof(key_buf), "Enter");      /* ⏎ */
+        else if (b1 == 0x8Cu && b2 == 0xA4u) snprintf(key_buf, sizeof(key_buf), "Enter");      /* ⌤ */
+        else if (b1 == 0x8Eu && b2 == 0x8Bu) snprintf(key_buf, sizeof(key_buf), "Esc");        /* ⎋ */
+        else if (b1 == 0x87u && b2 == 0xA5u) snprintf(key_buf, sizeof(key_buf), "Tab");        /* ⇥ */
+        else if (b1 == 0x90u && b2 == 0xA3u) snprintf(key_buf, sizeof(key_buf), "Space");      /* ␣ */
+        else if (b1 == 0x86u && b2 == 0x91u) snprintf(key_buf, sizeof(key_buf), "Up");         /* ↑ */
+        else if (b1 == 0x86u && b2 == 0x93u) snprintf(key_buf, sizeof(key_buf), "Down");       /* ↓ */
+        else if (b1 == 0x86u && b2 == 0x90u) snprintf(key_buf, sizeof(key_buf), "Left");       /* ← */
+        else if (b1 == 0x86u && b2 == 0x92u) snprintf(key_buf, sizeof(key_buf), "Right");      /* → */
+        else if (b1 == 0x86u && b2 == 0x96u) snprintf(key_buf, sizeof(key_buf), "Home");       /* ↖ */
+        else if (b1 == 0x86u && b2 == 0x98u) snprintf(key_buf, sizeof(key_buf), "End");        /* ↘ */
+        else if (b1 == 0x87u && b2 == 0x9Eu) snprintf(key_buf, sizeof(key_buf), "PgUp");       /* ⇞ */
+        else if (b1 == 0x87u && b2 == 0x9Fu) snprintf(key_buf, sizeof(key_buf), "PgDn");       /* ⇟ */
+    }
+    if (key_buf[0] == '\0' && klen > 0u) {
+        if (klen == 1u && p[0] >= 'a' && p[0] <= 'z') {
+            key_buf[0] = (char)(p[0] - 'a' + 'A');
+            key_buf[1] = '\0';
+        } else {
+            size_t copy_len = klen < (sizeof(key_buf) - 1u) ? klen : (sizeof(key_buf) - 1u);
+            memcpy(key_buf, p, copy_len);
+            key_buf[copy_len] = '\0';
+        }
+    }
+
+    bool win_ctrl  = remap_ctrl_to_cmd ? has_cmd  : has_ctrl;
+    bool win_meta  = remap_ctrl_to_cmd ? has_ctrl : has_cmd;
+    bool win_alt   = has_opt;
+    bool win_shift = has_shift;
+
+    size_t pos = 0u;
+    if (win_ctrl)  sillicon_append_part(out, out_cap, &pos, "Ctrl");
+    if (win_meta)  sillicon_append_part(out, out_cap, &pos, "Win");
+    if (win_alt)   sillicon_append_part(out, out_cap, &pos, "Alt");
+    if (win_shift) sillicon_append_part(out, out_cap, &pos, "Shift");
+    if (key_buf[0] != '\0') {
+        sillicon_append_part(out, out_cap, &pos, key_buf);
+    }
+}
+
 static void sillicon_win32_populate_menu_array(
     const char**                          p,
     HMENU                                 menu,
     const char*                           prefix_path,
     sillicon_win32_menu_command_table_t*  command_table,
+    bool                                  remap_ctrl_to_cmd,
     int                                   depth
 ) {
     if (depth > 4) {
@@ -1826,6 +2286,13 @@ static void sillicon_win32_populate_menu_array(
         }
 
         if (title != NULL && title[0] != '\0') {
+            if (strcmp(title, "-") == 0 || strcmp(title, "---") == 0) {
+                AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+                free(title);
+                free(shortcut);
+                continue;
+            }
+
             size_t plen = prefix_path ? strlen(prefix_path) : 0u;
             size_t tlen = strlen(title);
             cur_path_pre = (char*)malloc(plen + 1u + tlen + 1u);
@@ -1846,16 +2313,25 @@ static void sillicon_win32_populate_menu_array(
                 if (*peek != ']') {
                     submenu = CreatePopupMenu();
                     if (submenu != NULL) {
-                        sillicon_win32_populate_menu_array(&cp, submenu, cur_path_pre, command_table, depth + 1);
+                        sillicon_win32_populate_menu_array(
+                            &cp, submenu, cur_path_pre, command_table, remap_ctrl_to_cmd, depth + 1);
                     }
                 }
             }
 
-            size_t disp_len = tlen + (shortcut ? (strlen(shortcut) + 2u) : 0u) + 1u;
+            char mapped_shortcut[96];
+            mapped_shortcut[0] = '\0';
+            if (shortcut != NULL && shortcut[0] != '\0') {
+                sillicon_win32_format_mapped_shortcut(
+                    shortcut, remap_ctrl_to_cmd, mapped_shortcut, sizeof(mapped_shortcut));
+            }
+            const char* disp_shortcut = (mapped_shortcut[0] != '\0') ? mapped_shortcut : shortcut;
+
+            size_t disp_len = tlen + (disp_shortcut ? (strlen(disp_shortcut) + 2u) : 0u) + 1u;
             char* disp_utf8 = (char*)malloc(disp_len);
             if (disp_utf8 != NULL) {
-                if (shortcut != NULL && shortcut[0] != '\0') {
-                    snprintf(disp_utf8, disp_len, "%s\t%s", title, shortcut);
+                if (disp_shortcut != NULL && disp_shortcut[0] != '\0') {
+                    snprintf(disp_utf8, disp_len, "%s\t%s", title, disp_shortcut);
                 } else {
                     snprintf(disp_utf8, disp_len, "%s", title);
                 }
@@ -1885,6 +2361,977 @@ static void sillicon_win32_populate_menu_array(
     }
 }
 
+static void sillicon_win32_clear_top_menus(sillicon_win32_window_t* rec) {
+    if (rec == NULL) {
+        return;
+    }
+    for (int i = 0; i < rec->top_menu_count; ++i) {
+        free(rec->top_menus[i].title_utf8);
+        free(rec->top_menus[i].children_json);
+        rec->top_menus[i].title_utf8 = NULL;
+        rec->top_menus[i].children_json = NULL;
+    }
+    rec->top_menu_count = 0;
+    rec->hovered_menu_index = -1;
+    rec->active_menu_index = -1;
+}
+
+static void sillicon_win32_menu_strip_update_json(
+    sillicon_win32_window_t* rec,
+    const char*              json_utf8
+) {
+    if (rec == NULL || json_utf8 == NULL) {
+        return;
+    }
+    size_t jlen = strlen(json_utf8);
+    char* copy = (char*)malloc(jlen + 1u);
+    if (copy == NULL) {
+        return;
+    }
+    memcpy(copy, json_utf8, jlen + 1u);
+    free(rec->menu_strip_json);
+    rec->menu_strip_json = copy;
+    sillicon_win32_clear_top_menus(rec);
+
+    const char* cursor = rec->menu_strip_json;
+    sillicon_json_skip_ws(&cursor);
+    if (*cursor == '{') {
+        if (!rec->menu_strip_remap_explicit) {
+            const char* bpos = strstr(cursor, "\"bundleId\"");
+            if (bpos != NULL) {
+                const char* colon = strchr(bpos, ':');
+                if (colon != NULL) {
+                    const char* bp = colon + 1;
+                    char* bid = sillicon_json_parse_string(&bp);
+                    if (bid != NULL) {
+                        rec->menu_strip_remap_ctrl_to_cmd = !sillicon_win32_is_terminal_bundle_id(bid);
+                        free(bid);
+                    }
+                }
+            }
+        }
+        const char* items_pos = strstr(cursor, "\"items\"");
+        if (items_pos != NULL) {
+            const char* arr = strchr(items_pos, '[');
+            if (arr != NULL) {
+                cursor = arr;
+            }
+        }
+    }
+    if (*cursor != '[') {
+        return;
+    }
+    ++cursor;
+    while (*cursor != '\0' && rec->top_menu_count < SILLICON_MAX_TOP_MENUS) {
+        sillicon_json_skip_ws(&cursor);
+        if (*cursor == ']') {
+            break;
+        }
+        if (*cursor == ',') {
+            ++cursor;
+            continue;
+        }
+        if (*cursor != '{') {
+            sillicon_json_skip_value(&cursor);
+            continue;
+        }
+        ++cursor;
+
+        char* title = NULL;
+        bool enabled = true;
+        const char* children_start = NULL;
+        const char* children_end = NULL;
+
+        while (*cursor != '\0') {
+            sillicon_json_skip_ws(&cursor);
+            if (*cursor == '}') {
+                ++cursor;
+                break;
+            }
+            if (*cursor == ',') {
+                ++cursor;
+                continue;
+            }
+            char* key = sillicon_json_parse_string(&cursor);
+            sillicon_json_skip_ws(&cursor);
+            if (*cursor == ':') {
+                ++cursor;
+            }
+            sillicon_json_skip_ws(&cursor);
+            if (key != NULL && strcmp(key, "title") == 0) {
+                free(title);
+                title = sillicon_json_parse_string(&cursor);
+            } else if (key != NULL && strcmp(key, "enabled") == 0) {
+                enabled = (*cursor == 't');
+                sillicon_json_skip_value(&cursor);
+            } else if (key != NULL && strcmp(key, "children") == 0) {
+                if (*cursor == '[') {
+                    children_start = cursor;
+                    sillicon_json_skip_value(&cursor);
+                    children_end = cursor;
+                } else {
+                    sillicon_json_skip_value(&cursor);
+                }
+            } else {
+                sillicon_json_skip_value(&cursor);
+            }
+            free(key);
+        }
+
+        if (title != NULL && title[0] != '\0') {
+            bool is_apple_glyph = (strcmp(title, "Apple") == 0) ||
+                                  ((unsigned char)title[0] == 0xEFu &&
+                                   (unsigned char)title[1] == 0xA3u &&
+                                   (unsigned char)title[2] == 0xBFu &&
+                                   title[3] == '\0');
+            if (!is_apple_glyph) {
+                sillicon_win32_top_menu_t* slot = &rec->top_menus[rec->top_menu_count];
+                memset(slot, 0, sizeof(*slot));
+                MultiByteToWideChar(CP_UTF8, 0, title, -1, slot->title, 64);
+                slot->title[63] = L'\0';
+                slot->title_utf8 = title;
+                title = NULL;
+                slot->enabled = enabled;
+                if (children_start != NULL && children_end > children_start) {
+                    size_t clen = (size_t)(children_end - children_start);
+                    slot->children_json = (char*)malloc(clen + 1u);
+                    if (slot->children_json != NULL) {
+                        memcpy(slot->children_json, children_start, clen);
+                        slot->children_json[clen] = '\0';
+                    }
+                }
+                rec->top_menu_count++;
+            }
+        }
+        free(title);
+    }
+}
+
+static HFONT sillicon_win32_create_strip_font(UINT dpi, int px_at_96, int weight) {
+    int h = -MulDiv(px_at_96, (int)(dpi > 0 ? dpi : 96u), 96);
+    HFONT f = CreateFontW(
+        h, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    if (f == NULL) {
+        f = CreateFontW(
+            h, 0, 0, 0, weight, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    }
+    return f;
+}
+
+static void sillicon_win32_layout_menu_strip(sillicon_win32_window_t* rec) {
+    if (rec == NULL || rec->hwnd == NULL) {
+        return;
+    }
+    UINT dpi = GetDpiForWindow(rec->hwnd);
+    if (dpi == 0) dpi = 96;
+    int s = (int)dpi;
+
+    int strip_h  = MulDiv(SILLICON_MENU_STRIP_HEIGHT_PX, s, 96);
+    int pad_x    = MulDiv(14, s, 96);
+    int icon_sz  = MulDiv(16, s, 96);
+    int icon_gap = MulDiv(8, s, 96);
+    int app_gap  = MulDiv(10, s, 96);
+    int item_pad = MulDiv(10, s, 96);
+    int item_gap = MulDiv(2, s, 96);
+    int item_h   = MulDiv(28, s, 96);
+    int item_y   = (strip_h - item_h) / 2;
+
+    HDC hdc = GetDC(rec->hwnd);
+    HFONT bold_font = sillicon_win32_create_strip_font(dpi, 13, FW_SEMIBOLD);
+    HFONT reg_font  = sillicon_win32_create_strip_font(dpi, 13, FW_NORMAL);
+    HFONT cap_font  = sillicon_win32_create_strip_font(dpi, 12, FW_NORMAL);
+
+    int x = pad_x + icon_sz + icon_gap;
+    SIZE sz = {0, 0};
+
+    const wchar_t* app_name = (rec->menu_strip_app_name[0] != L'\0')
+                                  ? rec->menu_strip_app_name
+                                  : L"Mac";
+    HGDIOBJ old_font = SelectObject(hdc, bold_font);
+    GetTextExtentPoint32W(hdc, app_name, (int)wcslen(app_name), &sz);
+    x += sz.cx + app_gap;
+
+    SelectObject(hdc, reg_font);
+    for (int i = 0; i < rec->top_menu_count; ++i) {
+        SIZE isz = {0, 0};
+        GetTextExtentPoint32W(hdc, rec->top_menus[i].title, (int)wcslen(rec->top_menus[i].title), &isz);
+        int w = isz.cx + item_pad * 2;
+        rec->top_menus[i].item_rect.left   = x;
+        rec->top_menus[i].item_rect.top    = item_y;
+        rec->top_menus[i].item_rect.right  = x + w;
+        rec->top_menus[i].item_rect.bottom = item_y + item_h;
+        x += w + item_gap;
+    }
+
+    int badge_extra = MulDiv(12, s, 96);
+    if (rec->menu_strip_source_host[0] != L'\0') {
+        SelectObject(hdc, cap_font);
+        SIZE bsz = {0, 0};
+        GetTextExtentPoint32W(
+            hdc, rec->menu_strip_source_host, (int)wcslen(rec->menu_strip_source_host), &bsz);
+        /* divider + gap + mac icon + gap + host text */
+        badge_extra = MulDiv(10, s, 96) + 1 + MulDiv(12, s, 96) + MulDiv(14, s, 96) + MulDiv(6, s, 96) + bsz.cx;
+    }
+
+    SelectObject(hdc, old_font);
+    if (bold_font) DeleteObject(bold_font);
+    if (reg_font) DeleteObject(reg_font);
+    if (cap_font) DeleteObject(cap_font);
+    ReleaseDC(rec->hwnd, hdc);
+
+    int total_w = x + badge_extra + pad_x;
+    int min_w = MulDiv(240, s, 96);
+    if (total_w < min_w) total_w = min_w;
+    rec->menu_strip_width_px = total_w;
+}
+
+static void sillicon_dib_blend_pixel(
+    uint32_t* px,
+    uint8_t   sr,
+    uint8_t   sg,
+    uint8_t   sb,
+    uint8_t   sa
+) {
+    if (sa == 0u) return;
+    uint32_t dst = *px;
+    uint32_t da = (dst >> 24) & 0xFFu;
+    uint32_t dr = (dst >> 16) & 0xFFu;
+    uint32_t dg = (dst >> 8)  & 0xFFu;
+    uint32_t db =  dst        & 0xFFu;
+
+    uint32_t spr = ((uint32_t)sr * (uint32_t)sa + 127u) / 255u;
+    uint32_t spg = ((uint32_t)sg * (uint32_t)sa + 127u) / 255u;
+    uint32_t spb = ((uint32_t)sb * (uint32_t)sa + 127u) / 255u;
+    uint32_t inv = 255u - (uint32_t)sa;
+
+    uint32_t oa = (uint32_t)sa + (da * inv + 127u) / 255u;
+    uint32_t or_ = spr + (dr * inv + 127u) / 255u;
+    uint32_t og = spg + (dg * inv + 127u) / 255u;
+    uint32_t ob = spb + (db * inv + 127u) / 255u;
+    if (oa > 255u) oa = 255u;
+    if (or_ > 255u) or_ = 255u;
+    if (og > 255u) og = 255u;
+    if (ob > 255u) ob = 255u;
+    *px = (oa << 24) | (or_ << 16) | (og << 8) | ob;
+}
+
+static void sillicon_dib_fill_round_rect(
+    uint32_t* pixels,
+    int       w,
+    int       h,
+    RECT      r,
+    int       radius,
+    uint8_t   cr,
+    uint8_t   cg,
+    uint8_t   cb,
+    uint8_t   ca
+) {
+    if (pixels == NULL || ca == 0u) return;
+    int x0 = r.left < 0 ? 0 : r.left;
+    int y0 = r.top < 0 ? 0 : r.top;
+    int x1 = r.right > w ? w : r.right;
+    int y1 = r.bottom > h ? h : r.bottom;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    int rw = r.right - r.left;
+    int rh = r.bottom - r.top;
+    if (radius * 2 > rw) radius = rw / 2;
+    if (radius * 2 > rh) radius = rh / 2;
+    if (radius < 0) radius = 0;
+    float rf = (float)radius;
+
+    for (int y = y0; y < y1; ++y) {
+        for (int x = x0; x < x1; ++x) {
+            float dx = 0.0f;
+            float dy = 0.0f;
+            if (radius > 0) {
+                float lx = (float)(x - r.left) + 0.5f;
+                float ly = (float)(y - r.top) + 0.5f;
+                if (lx < rf) dx = rf - lx;
+                else if (lx > (float)rw - rf) dx = lx - ((float)rw - rf);
+                if (ly < rf) dy = rf - ly;
+                else if (ly > (float)rh - rf) dy = ly - ((float)rh - rf);
+                if (dx > 0.0f && dy > 0.0f) {
+                    float dist_sq = dx * dx + dy * dy;
+                    if (dist_sq > (rf + 0.5f) * (rf + 0.5f)) {
+                        continue;
+                    }
+                    if (dist_sq > (rf - 0.5f) * (rf - 0.5f)) {
+                        float edge_cov = rf + 0.5f - (dist_sq / (rf > 0.5f ? rf : 1.0f));
+                        if (edge_cov < 0.0f) edge_cov = 0.0f;
+                        if (edge_cov > 1.0f) edge_cov = 1.0f;
+                        uint8_t ea = (uint8_t)((float)ca * edge_cov);
+                        sillicon_dib_blend_pixel(&pixels[y * w + x], cr, cg, cb, ea);
+                        continue;
+                    }
+                }
+            }
+            sillicon_dib_blend_pixel(&pixels[y * w + x], cr, cg, cb, ca);
+        }
+    }
+}
+
+static void sillicon_dib_draw_text_aa(
+    uint32_t*      dst_pixels,
+    int            w,
+    int            h,
+    HFONT          font,
+    const wchar_t* text,
+    RECT           r,
+    UINT           fmt,
+    uint8_t        cr,
+    uint8_t        cg,
+    uint8_t        cb,
+    uint8_t        ca
+) {
+    if (dst_pixels == NULL || font == NULL || text == NULL || text[0] == L'\0') {
+        return;
+    }
+    int x0 = r.left < 0 ? 0 : r.left;
+    int y0 = r.top < 0 ? 0 : r.top;
+    int x1 = r.right > w ? w : r.right;
+    int y1 = r.bottom > h ? h : r.bottom;
+    int tw = x1 - x0;
+    int th = y1 - y0;
+    if (tw <= 0 || th <= 0) {
+        return;
+    }
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = tw;
+    bmi.bmiHeader.biHeight      = -th;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    uint32_t* mask_pixels = NULL;
+    HDC mem_dc = CreateCompatibleDC(NULL);
+    HBITMAP hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, (void**)&mask_pixels, NULL, 0);
+    if (mem_dc == NULL || hbm == NULL || mask_pixels == NULL) {
+        if (hbm) DeleteObject(hbm);
+        if (mem_dc) DeleteDC(mem_dc);
+        return;
+    }
+    HGDIOBJ old_bm = SelectObject(mem_dc, hbm);
+    HGDIOBJ old_f  = SelectObject(mem_dc, font);
+    memset(mask_pixels, 0, (size_t)tw * (size_t)th * sizeof(uint32_t));
+    SetBkMode(mem_dc, TRANSPARENT);
+    SetTextColor(mem_dc, RGB(255, 255, 255));
+
+    RECT local_r = {r.left - x0, r.top - y0, r.right - x0, r.bottom - y0};
+    DrawTextW(mem_dc, text, -1, &local_r, fmt);
+    GdiFlush();
+
+    for (int y = 0; y < th; ++y) {
+        for (int x = 0; x < tw; ++x) {
+            uint32_t m = mask_pixels[y * tw + x];
+            uint8_t cov = (uint8_t)((m >> 8) & 0xFFu);
+            if (cov > 0u) {
+                uint8_t eff_a = (uint8_t)(((uint32_t)cov * (uint32_t)ca + 127u) / 255u);
+                sillicon_dib_blend_pixel(&dst_pixels[(y0 + y) * w + (x0 + x)], cr, cg, cb, eff_a);
+            }
+        }
+    }
+
+    SelectObject(mem_dc, old_f);
+    SelectObject(mem_dc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(mem_dc);
+}
+
+static void sillicon_win32_paint_menu_strip(HWND hwnd, sillicon_win32_window_t* rec) {
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(hwnd, &ps);
+    if (rec == NULL) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    RECT cr;
+    GetClientRect(hwnd, &cr);
+    int w = cr.right - cr.left;
+    int h = cr.bottom - cr.top;
+    if (w <= 0 || h <= 0) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    UINT dpi = GetDpiForWindow(hwnd);
+    if (dpi == 0) dpi = 96;
+    int s = (int)dpi;
+    bool is_dark = rec->menu_strip_dark_theme;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = w;
+    bmi.bmiHeader.biHeight      = -h;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    uint32_t* pixels = NULL;
+    HDC mem_dc = CreateCompatibleDC(hdc);
+    HBITMAP hbm = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, (void**)&pixels, NULL, 0);
+    if (mem_dc == NULL || hbm == NULL || pixels == NULL) {
+        if (hbm) DeleteObject(hbm);
+        if (mem_dc) DeleteDC(mem_dc);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+    HGDIOBJ old_bm = SelectObject(mem_dc, hbm);
+
+    if (rec->menu_strip_acrylic_active) {
+        /* Transparent surface so Win11 DWM DWMSBT_TRANSIENTWINDOW Acrylic shines cleanly through */
+        memset(pixels, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+    } else {
+        /* Safe Fluent 2 fallback surface on Windows 10 / pre-22H2 */
+        uint32_t bg = is_dark ? 0xFF2C2C2Cu : 0xFFF9F9F9u;
+        uint32_t bd = is_dark ? 0xFF454545u : 0xFFDADADAu;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                bool edge = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
+                pixels[y * w + x] = edge ? bd : bg;
+            }
+        }
+    }
+
+    uint8_t fg_r = is_dark ? 255u : 26u;
+    uint8_t fg_g = is_dark ? 255u : 26u;
+    uint8_t fg_b = is_dark ? 255u : 26u;
+    uint8_t sec_r = is_dark ? 200u : 97u;
+    uint8_t sec_g = is_dark ? 200u : 97u;
+    uint8_t sec_b = is_dark ? 200u : 97u;
+    uint8_t acc_r = is_dark ? 96u : 0u;
+    uint8_t acc_g = is_dark ? 205u : 95u;
+    uint8_t acc_b = is_dark ? 255u : 184u;
+
+    int pad_x    = MulDiv(14, s, 96);
+    int icon_sz  = MulDiv(16, s, 96);
+    int icon_gap = MulDiv(8, s, 96);
+    int pill_rad = MulDiv(4, s, 96);
+
+    /* Left app glyph pill (matching Fluent 2 / mockup 06) */
+    RECT icon_r = {pad_x, (h - icon_sz) / 2, pad_x + icon_sz, (h + icon_sz) / 2};
+    sillicon_dib_fill_round_rect(pixels, w, h, icon_r, MulDiv(4, s, 96), acc_r, acc_g, acc_b, 230u);
+    RECT inner_bar = {
+        icon_r.left + MulDiv(3, s, 96),
+        icon_r.top + MulDiv(3, s, 96),
+        icon_r.right - MulDiv(3, s, 96),
+        icon_r.top + MulDiv(6, s, 96)
+    };
+    sillicon_dib_fill_round_rect(pixels, w, h, inner_bar, 1, 255u, 255u, 255u, 235u);
+
+    HFONT bold_font = sillicon_win32_create_strip_font(dpi, 13, FW_SEMIBOLD);
+    HFONT reg_font  = sillicon_win32_create_strip_font(dpi, 13, FW_NORMAL);
+    HFONT cap_font  = sillicon_win32_create_strip_font(dpi, 12, FW_NORMAL);
+
+    const wchar_t* app_name = (rec->menu_strip_app_name[0] != L'\0')
+                                  ? rec->menu_strip_app_name
+                                  : L"Mac";
+    int app_x = pad_x + icon_sz + icon_gap;
+    int app_right = (rec->top_menu_count > 0) ? rec->top_menus[0].item_rect.left - MulDiv(6, s, 96) : (w - pad_x);
+    RECT app_r = {app_x, 0, app_right, h};
+    sillicon_dib_draw_text_aa(
+        pixels, w, h, bold_font, app_name, app_r,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        fg_r, fg_g, fg_b, 245u);
+
+    /* Top-level remote app menu headers with Fluent 2 hover/active fills */
+    for (int i = 0; i < rec->top_menu_count; ++i) {
+        RECT ir = rec->top_menus[i].item_rect;
+        if (i == rec->active_menu_index) {
+            if (is_dark) {
+                sillicon_dib_fill_round_rect(pixels, w, h, ir, pill_rad, 255u, 255u, 255u, 28u);
+            } else {
+                sillicon_dib_fill_round_rect(pixels, w, h, ir, pill_rad, 0u, 0u, 0u, 20u);
+            }
+        } else if (i == rec->hovered_menu_index) {
+            if (is_dark) {
+                sillicon_dib_fill_round_rect(pixels, w, h, ir, pill_rad, 255u, 255u, 255u, 17u);
+            } else {
+                sillicon_dib_fill_round_rect(pixels, w, h, ir, pill_rad, 0u, 0u, 0u, 12u);
+            }
+        }
+        uint8_t item_a = rec->top_menus[i].enabled ? 240u : 115u;
+        sillicon_dib_draw_text_aa(
+            pixels, w, h, reg_font, rec->top_menus[i].title, ir,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            fg_r, fg_g, fg_b, item_a);
+    }
+
+    /* Right-aligned source Mac badge (subtle divider + monochrome Mac glyph + host name) */
+    if (rec->menu_strip_source_host[0] != L'\0') {
+        HGDIOBJ old_f = SelectObject(mem_dc, cap_font);
+        SIZE bsz = {0, 0};
+        GetTextExtentPoint32W(
+            mem_dc, rec->menu_strip_source_host, (int)wcslen(rec->menu_strip_source_host), &bsz);
+        SelectObject(mem_dc, old_f);
+
+        int badge_text_x = w - pad_x - bsz.cx;
+        int mac_icon_w   = MulDiv(13, s, 96);
+        int mac_icon_h   = MulDiv(10, s, 96);
+        int mac_icon_x   = badge_text_x - MulDiv(6, s, 96) - mac_icon_w;
+        int div_x        = mac_icon_x - MulDiv(12, s, 96);
+
+        if (div_x > app_x + MulDiv(24, s, 96)) {
+            int div_h = MulDiv(16, s, 96);
+            RECT div_r = {div_x, (h - div_h) / 2, div_x + 1, (h + div_h) / 2};
+            if (is_dark) {
+                sillicon_dib_fill_round_rect(pixels, w, h, div_r, 0, 255u, 255u, 255u, 22u);
+            } else {
+                sillicon_dib_fill_round_rect(pixels, w, h, div_r, 0, 0u, 0u, 0u, 21u);
+            }
+
+            RECT mac_r = {mac_icon_x, (h - mac_icon_h) / 2, mac_icon_x + mac_icon_w, (h + mac_icon_h) / 2};
+            sillicon_dib_fill_round_rect(pixels, w, h, mac_r, MulDiv(2, s, 96), sec_r, sec_g, sec_b, 215u);
+            RECT mac_scr = {mac_r.left + 2, mac_r.top + 2, mac_r.right - 2, mac_r.bottom - 2};
+            sillicon_dib_fill_round_rect(
+                pixels, w, h, mac_scr, 1,
+                is_dark ? 40u : 244u, is_dark ? 40u : 244u, is_dark ? 40u : 244u, 220u);
+
+            RECT badge_r = {badge_text_x, 0, w - pad_x + 2, h};
+            sillicon_dib_draw_text_aa(
+                pixels, w, h, cap_font, rec->menu_strip_source_host, badge_r,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                sec_r, sec_g, sec_b, 230u);
+        }
+    }
+
+    if (bold_font) DeleteObject(bold_font);
+    if (reg_font) DeleteObject(reg_font);
+    if (cap_font) DeleteObject(cap_font);
+
+    BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_bm);
+    DeleteObject(hbm);
+    DeleteDC(mem_dc);
+    EndPaint(hwnd, &ps);
+}
+
+static bool sillicon_win32_ensure_menu_strip_hwnd(sillicon_win32_window_t* rec) {
+    if (rec == NULL || rec->hwnd == NULL || rec->is_popup || rec->ctx == NULL) {
+        return false;
+    }
+    if (rec->menu_strip_hwnd != NULL) {
+        return true;
+    }
+    if (!rec->ctx->menu_strip_class_registered) {
+        return false;
+    }
+
+    DWORD style = WS_POPUP;
+    DWORD ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    HWND strip = CreateWindowExW(
+        ex_style,
+        SILLICON_MENU_STRIP_CLASS_NAME,
+        L"",
+        style,
+        0,
+        0,
+        320,
+        SILLICON_MENU_STRIP_HEIGHT_PX,
+        rec->hwnd,
+        NULL,
+        GetModuleHandleW(NULL),
+        NULL);
+    if (strip == NULL) {
+        return false;
+    }
+    SetWindowLongPtrW(strip, GWLP_USERDATA, (LONG_PTR)rec);
+    rec->menu_strip_hwnd = strip;
+    rec->menu_strip_dark_theme = sillicon_win32_is_dark_theme();
+    rec->menu_strip_acrylic_active = sillicon_win32_apply_dwm_polish(
+        strip, rec->menu_strip_dark_theme, true);
+    if (!rec->menu_strip_acrylic_active) {
+        LONG_PTR ex = GetWindowLongPtrW(strip, GWL_EXSTYLE);
+        SetWindowLongPtrW(strip, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(strip, 0, 244, LWA_ALPHA);
+    }
+    return true;
+}
+
+static void sillicon_win32_reposition_menu_strip(sillicon_win32_window_t* rec) {
+    if (rec == NULL || rec->hwnd == NULL || rec->menu_strip_hwnd == NULL) {
+        return;
+    }
+    sillicon_win32_layout_menu_strip(rec);
+
+    RECT wr;
+    if (!GetWindowRect(rec->hwnd, &wr)) {
+        return;
+    }
+    UINT dpi = GetDpiForWindow(rec->hwnd);
+    if (dpi == 0) dpi = 96;
+    int strip_h = MulDiv(SILLICON_MENU_STRIP_HEIGHT_PX, (int)dpi, 96);
+    int gap_px  = MulDiv(SILLICON_MENU_STRIP_DOCK_GAP_PX, (int)dpi, 96);
+    int strip_w = rec->menu_strip_width_px > 0 ? rec->menu_strip_width_px : MulDiv(320, (int)dpi, 96);
+
+    RECT wa = {0, 0, 1920, 1040};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    HMONITOR mon = MonitorFromWindow(rec->hwnd, MONITOR_DEFAULTTONEAREST);
+    if (mon != NULL) {
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi)) {
+            wa = mi.rcWork;
+        }
+    }
+
+    int max_w = (wa.right - wa.left) - MulDiv(16, (int)dpi, 96);
+    if (max_w > 120 && strip_w > max_w) {
+        strip_w = max_w;
+    }
+
+    int x = wr.left;
+    int y = wr.top - gap_px - strip_h;
+    if (y < wa.top) {
+        y = wa.top;
+    }
+    if (x + strip_w > wa.right) {
+        x = wa.right - strip_w;
+    }
+    if (x < wa.left) {
+        x = wa.left;
+    }
+
+    SetWindowPos(
+        rec->menu_strip_hwnd,
+        HWND_TOP,
+        x,
+        y,
+        strip_w,
+        strip_h,
+        SWP_NOACTIVATE);
+}
+
+static void sillicon_win32_show_menu_strip(sillicon_win32_window_t* rec, bool request_if_empty) {
+    if (rec == NULL || rec->is_popup || rec->fake_minimized || rec->hwnd == NULL) {
+        return;
+    }
+    if (!sillicon_win32_ensure_menu_strip_hwnd(rec)) {
+        return;
+    }
+    rec->menu_strip_visible = true;
+    sillicon_win32_reposition_menu_strip(rec);
+    ShowWindow(rec->menu_strip_hwnd, SW_SHOWNOACTIVATE);
+    InvalidateRect(rec->menu_strip_hwnd, NULL, FALSE);
+
+    if (request_if_empty && rec->top_menu_count == 0 && !rec->menu_strip_pending_fetch &&
+        rec->ctx != NULL && rec->ctx->input_cb != NULL) {
+        rec->menu_strip_pending_fetch = true;
+        rec->ctx->input_cb(
+            rec->ctx->user_ctx,
+            rec->window_id,
+            SILLICON_INPUT_MENU_REQUEST,
+            0.0f,
+            0.0f,
+            0,
+            0.0f,
+            0.0f,
+            0,
+            NULL);
+    }
+}
+
+static void sillicon_win32_hide_menu_strip(sillicon_win32_window_t* rec) {
+    if (rec == NULL) {
+        return;
+    }
+    rec->menu_strip_visible = false;
+    rec->menu_strip_pending_fetch = false;
+    rec->hovered_menu_index = -1;
+    rec->active_menu_index = -1;
+    if (rec->menu_strip_hwnd != NULL) {
+        ShowWindow(rec->menu_strip_hwnd, SW_HIDE);
+    }
+}
+
+static void sillicon_win32_refresh_window_theme(sillicon_win32_window_t* rec) {
+    if (rec == NULL) {
+        return;
+    }
+    bool is_dark = sillicon_win32_is_dark_theme();
+    rec->menu_strip_dark_theme = is_dark;
+    if (rec->hwnd != NULL) {
+        sillicon_win32_apply_dwm_polish(rec->hwnd, is_dark, false);
+    }
+    if (rec->menu_strip_hwnd != NULL) {
+        rec->menu_strip_acrylic_active = sillicon_win32_apply_dwm_polish(
+            rec->menu_strip_hwnd, is_dark, true);
+        if (rec->menu_strip_visible) {
+            InvalidateRect(rec->menu_strip_hwnd, NULL, FALSE);
+        }
+    }
+}
+
+static void sillicon_win32_destroy_menu_strip(sillicon_win32_window_t* rec) {
+    if (rec == NULL) {
+        return;
+    }
+    if (rec->menu_strip_hwnd != NULL) {
+        SetWindowLongPtrW(rec->menu_strip_hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(rec->menu_strip_hwnd);
+        rec->menu_strip_hwnd = NULL;
+    }
+    rec->menu_strip_visible = false;
+    sillicon_win32_clear_top_menus(rec);
+    free(rec->menu_strip_json);
+    rec->menu_strip_json = NULL;
+}
+
+static void sillicon_win32_open_top_menu_popup(sillicon_win32_window_t* rec, int index) {
+    if (rec == NULL || index < 0 || index >= rec->top_menu_count || rec->menu_strip_hwnd == NULL) {
+        return;
+    }
+    sillicon_win32_top_menu_t* item = &rec->top_menus[index];
+    if (!item->enabled) {
+        return;
+    }
+
+    if (item->children_json == NULL || item->children_json[0] == '\0') {
+        if (item->title_utf8 != NULL && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
+            sillicon_win32_hide_menu_strip(rec);
+            rec->ctx->input_cb(
+                rec->ctx->user_ctx,
+                rec->window_id,
+                SILLICON_INPUT_MENU_INVOKE,
+                0.0f,
+                0.0f,
+                0,
+                0.0f,
+                0.0f,
+                0,
+                item->title_utf8);
+        }
+        return;
+    }
+
+    HMENU popup = CreatePopupMenu();
+    if (popup == NULL) {
+        return;
+    }
+    sillicon_win32_menu_command_table_t command_table;
+    memset(&command_table, 0, sizeof(command_table));
+    const char* cp = item->children_json;
+    sillicon_win32_populate_menu_array(
+        &cp, popup, item->title_utf8, &command_table, rec->menu_strip_remap_ctrl_to_cmd, 0);
+
+    RECT cr;
+    GetClientRect(rec->menu_strip_hwnd, &cr);
+    POINT pt = {item->item_rect.left, cr.bottom + 2};
+    ClientToScreen(rec->menu_strip_hwnd, &pt);
+
+    rec->active_menu_index = index;
+    rec->menu_strip_popup_open = true;
+    InvalidateRect(rec->menu_strip_hwnd, NULL, FALSE);
+    UpdateWindow(rec->menu_strip_hwnd);
+
+    SetForegroundWindow(rec->hwnd);
+    UINT chosen_cmd = (UINT)TrackPopupMenuEx(
+        popup,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        rec->hwnd,
+        NULL);
+    DestroyMenu(popup);
+
+    rec->menu_strip_popup_open = false;
+    rec->active_menu_index = -1;
+
+    if (chosen_cmd >= 0x2000u && (chosen_cmd - 0x2000u) < command_table.count) {
+        const char* chosen_path = command_table.paths[chosen_cmd - 0x2000u];
+        sillicon_win32_hide_menu_strip(rec);
+        if (chosen_path != NULL && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
+            rec->ctx->input_cb(
+                rec->ctx->user_ctx,
+                rec->window_id,
+                SILLICON_INPUT_MENU_INVOKE,
+                0.0f,
+                0.0f,
+                0,
+                0.0f,
+                0.0f,
+                0,
+                chosen_path);
+        }
+    } else if (rec->menu_strip_visible) {
+        HWND fg = GetForegroundWindow();
+        if (fg != rec->hwnd && fg != rec->menu_strip_hwnd) {
+            sillicon_win32_hide_menu_strip(rec);
+        } else if (rec->menu_strip_hwnd != NULL) {
+            InvalidateRect(rec->menu_strip_hwnd, NULL, FALSE);
+        }
+    }
+
+    for (UINT i = 0; i < command_table.count; ++i) {
+        free(command_table.paths[i]);
+    }
+}
+
+static int sillicon_win32_hit_test_top_menu(const sillicon_win32_window_t* rec, int x, int y) {
+    if (rec == NULL) {
+        return -1;
+    }
+    POINT pt = {x, y};
+    for (int i = 0; i < rec->top_menu_count; ++i) {
+        if (PtInRect(&rec->top_menus[i].item_rect, pt)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static LRESULT CALLBACK sillicon_menu_strip_wndproc(
+    HWND   hwnd,
+    UINT   msg,
+    WPARAM wparam,
+    LPARAM lparam
+) {
+    sillicon_win32_window_t* rec =
+        (sillicon_win32_window_t*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+        case WM_PAINT:
+            sillicon_win32_paint_menu_strip(hwnd, rec);
+            return 0;
+        case WM_MOUSEMOVE: {
+            if (rec != NULL) {
+                if (!rec->strip_mouse_tracking) {
+                    TRACKMOUSEEVENT tme;
+                    memset(&tme, 0, sizeof(tme));
+                    tme.cbSize    = sizeof(tme);
+                    tme.dwFlags   = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    if (TrackMouseEvent(&tme)) {
+                        rec->strip_mouse_tracking = true;
+                    }
+                }
+                int idx = sillicon_win32_hit_test_top_menu(
+                    rec, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+                if (idx != rec->hovered_menu_index) {
+                    rec->hovered_menu_index = idx;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSELEAVE: {
+            if (rec != NULL) {
+                rec->strip_mouse_tracking = false;
+                if (rec->hovered_menu_index != -1) {
+                    rec->hovered_menu_index = -1;
+                    InvalidateRect(hwnd, NULL, FALSE);
+                }
+            }
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (rec != NULL) {
+                int idx = sillicon_win32_hit_test_top_menu(
+                    rec, GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+                if (idx >= 0) {
+                    sillicon_win32_open_top_menu_popup(rec, idx);
+                } else if (rec->top_menu_count == 0 && rec->ctx != NULL && rec->ctx->input_cb != NULL) {
+                    rec->menu_strip_pending_fetch = true;
+                    rec->ctx->input_cb(
+                        rec->ctx->user_ctx,
+                        rec->window_id,
+                        SILLICON_INPUT_MENU_REQUEST,
+                        0.0f,
+                        0.0f,
+                        0,
+                        0.0f,
+                        0.0f,
+                        0,
+                        NULL);
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (wparam == VK_ESCAPE && rec != NULL) {
+                sillicon_win32_hide_menu_strip(rec);
+                return 0;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+int32_t sillicon_shell_configure_menu_strip(
+    sillicon_shell_ctx_t* ctx,
+    uint64_t              window_id,
+    const char*           app_name_utf8,
+    const char*           source_host_utf8,
+    bool                  remap_ctrl_to_cmd,
+    const char*           menu_json_utf8
+) {
+    if (ctx == NULL) {
+        return -1;
+    }
+    sillicon_win32_window_t* rec = find_window_record(ctx, window_id);
+    if (rec == NULL || rec->hwnd == NULL) {
+        return -2;
+    }
+
+    if (app_name_utf8 != NULL && app_name_utf8[0] != '\0') {
+        MultiByteToWideChar(CP_UTF8, 0, app_name_utf8, -1, rec->menu_strip_app_name, 128);
+        rec->menu_strip_app_name[127] = L'\0';
+        rec->menu_strip_app_name_explicit = true;
+    }
+    if (source_host_utf8 != NULL) {
+        MultiByteToWideChar(CP_UTF8, 0, source_host_utf8, -1, rec->menu_strip_source_host, 128);
+        rec->menu_strip_source_host[127] = L'\0';
+    }
+    rec->menu_strip_remap_ctrl_to_cmd = remap_ctrl_to_cmd;
+    rec->menu_strip_remap_explicit = true;
+
+    if (menu_json_utf8 != NULL && menu_json_utf8[0] != '\0') {
+        sillicon_win32_menu_strip_update_json(rec, menu_json_utf8);
+    }
+    if (rec->menu_strip_visible && rec->menu_strip_hwnd != NULL) {
+        sillicon_win32_reposition_menu_strip(rec);
+        InvalidateRect(rec->menu_strip_hwnd, NULL, FALSE);
+    }
+    return 0;
+}
+
+int32_t sillicon_shell_set_menu_strip_visible(
+    sillicon_shell_ctx_t* ctx,
+    uint64_t              window_id,
+    bool                  visible
+) {
+    if (ctx == NULL) {
+        return -1;
+    }
+    sillicon_win32_window_t* rec = find_window_record(ctx, window_id);
+    if (rec == NULL || rec->hwnd == NULL) {
+        return -2;
+    }
+    if (visible) {
+        sillicon_win32_show_menu_strip(rec, false);
+    } else {
+        sillicon_win32_hide_menu_strip(rec);
+    }
+    return 0;
+}
+
 int32_t sillicon_shell_show_native_menu(
     sillicon_shell_ctx_t* ctx,
     uint64_t              window_id,
@@ -1896,6 +3343,13 @@ int32_t sillicon_shell_show_native_menu(
     sillicon_win32_window_t* window_record = find_window_record(ctx, window_id);
     if (window_record == NULL || window_record->hwnd == NULL) {
         return -2;
+    }
+
+    sillicon_win32_menu_strip_update_json(window_record, menu_json_utf8);
+    if (window_record->menu_strip_visible || window_record->menu_strip_pending_fetch) {
+        window_record->menu_strip_pending_fetch = false;
+        sillicon_win32_show_menu_strip(window_record, false);
+        return 0;
     }
 
     const char* cursor = menu_json_utf8;
@@ -1919,7 +3373,8 @@ int32_t sillicon_shell_show_native_menu(
     }
     sillicon_win32_menu_command_table_t command_table;
     memset(&command_table, 0, sizeof(command_table));
-    sillicon_win32_populate_menu_array(&cursor, root_menu, NULL, &command_table, 0);
+    sillicon_win32_populate_menu_array(
+        &cursor, root_menu, NULL, &command_table, window_record->menu_strip_remap_ctrl_to_cmd, 0);
 
     POINT popup_pt = {16, 48};
     ClientToScreen(window_record->hwnd, &popup_pt);

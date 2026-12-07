@@ -28,6 +28,172 @@ pub use native_bridge::{
 
 pub const UNIFIED_MAC_TITLEBAR_HEIGHT_PT: f32 = 52.0;
 pub const RESIZE_BORDER_THICKNESS_PT: f32 = 6.0;
+pub const MAC_MENU_STRIP_HEIGHT_PX: u32 = 40;
+pub const MAC_MENU_STRIP_DOCK_GAP_PX: u32 = 6;
+pub const MAC_MENU_STRIP_HOVER_EDGE_PX: u32 = 8;
+
+/// Optional configuration for the Windows 11 floating Acrylic Mac Menu Strip docked above a
+/// seamless remote Mac window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacMenuStripConfig {
+    /// Bold application name shown on the left side of the menu strip (e.g. `"备忘录"` or `"Notes"`).
+    pub app_name: String,
+    /// Source Mac badge displayed on the right side of the menu strip (e.g. `"Mac Studio"`).
+    pub source_host_name: String,
+    /// Whether macOS Command (`⌘`) menu accelerators are displayed as Windows `Ctrl+...`
+    /// (`true` for standard GUI apps; `false` for terminals that preserve raw `Ctrl`).
+    pub remap_ctrl_to_cmd: bool,
+    /// Optional lazily serialized menu bar JSON (`{"items":[...]}` or `[...]`).
+    /// Leave `None` to keep any already-cached menu tree intact.
+    pub menu_json: Option<String>,
+}
+
+impl Default for MacMenuStripConfig {
+    fn default() -> Self {
+        Self {
+            app_name: String::new(),
+            source_host_name: String::from("Mac"),
+            remap_ctrl_to_cmd: true,
+            menu_json: None,
+        }
+    }
+}
+
+/// Returns the default `remap_ctrl_to_cmd` policy for a remote macOS bundle identifier or
+/// Windows `AppUserModelID`: terminal emulators preserve raw `Ctrl` (`false`), while standard
+/// desktop apps remap `Ctrl` to macOS `⌘ Command` (`true`).
+pub fn default_remap_ctrl_to_cmd_for_bundle(bundle_id: &str) -> bool {
+    let lower = bundle_id.to_ascii_lowercase();
+    const TERMINAL_BUNDLES: [&str; 5] = [
+        "com.apple.terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.warp-stable",
+        "net.kovidgoyal.kitty",
+        "com.github.wez.wezterm",
+    ];
+    !TERMINAL_BUNDLES.iter().any(|term| lower.contains(term))
+}
+
+/// Formats a macOS menu accelerator string (e.g. `"⌘C"`, `"⇧⌘Z"`, `"⌥⌘I"`, `"⌃C"`,
+/// `"Cmd+Shift+Z"`) into a Windows 11 native menu shortcut label (`"Ctrl+C"`, `"Ctrl+Shift+Z"`,
+/// `"Ctrl+Alt+I"`, `"Win+C"`).
+///
+/// - When `remap_ctrl_to_cmd` is `true` (standard Mac apps such as Notes, Safari, Xcode), macOS
+///   `⌘` (Command) is presented as `Ctrl` and `⌃` (Control) is presented as `Win`.
+/// - When `remap_ctrl_to_cmd` is `false` (terminals preserving raw `Ctrl`), macOS `⌃` (Control)
+///   remains `Ctrl` and `⌘` (Command) is presented as `Win`.
+pub fn format_windows_mapped_shortcut(mac_shortcut: &str, remap_ctrl_to_cmd: bool) -> String {
+    let trimmed = mac_shortcut.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut has_cmd = false;
+    let mut has_ctrl = false;
+    let mut has_opt = false;
+    let mut has_shift = false;
+
+    let mut rest = trimmed;
+    loop {
+        rest = rest.trim_start();
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some('⌘') => {
+                has_cmd = true;
+                rest = chars.as_str();
+            }
+            Some('⌃') => {
+                has_ctrl = true;
+                rest = chars.as_str();
+            }
+            Some('⌥') => {
+                has_opt = true;
+                rest = chars.as_str();
+            }
+            Some('⇧') => {
+                has_shift = true;
+                rest = chars.as_str();
+            }
+            _ => break,
+        }
+    }
+
+    // Parse optional `+`-delimited text modifier prefixes (e.g. `Cmd+Shift+Z`, `Ctrl+C`).
+    while let Some(plus_idx) = rest.find('+') {
+        if plus_idx == 0 {
+            break;
+        }
+        let token = rest[..plus_idx].trim();
+        let matched = match token.to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" | "win" => {
+                has_cmd = true;
+                true
+            }
+            "ctrl" | "control" => {
+                has_ctrl = true;
+                true
+            }
+            "opt" | "option" | "alt" => {
+                has_opt = true;
+                true
+            }
+            "shift" => {
+                has_shift = true;
+                true
+            }
+            _ => false,
+        };
+        if !matched {
+            break;
+        }
+        rest = rest[plus_idx + 1..].trim_start();
+    }
+
+    let key_part = match rest.trim() {
+        "" => String::new(),
+        "⌫" => String::from("Backspace"),
+        "⌦" => String::from("Del"),
+        "↩" | "⏎" | "⌤" => String::from("Enter"),
+        "⎋" => String::from("Esc"),
+        "⇥" => String::from("Tab"),
+        "␣" => String::from("Space"),
+        "↑" => String::from("Up"),
+        "↓" => String::from("Down"),
+        "←" => String::from("Left"),
+        "→" => String::from("Right"),
+        "↖" => String::from("Home"),
+        "↘" => String::from("End"),
+        "⇞" => String::from("PgUp"),
+        "⇟" => String::from("PgDn"),
+        other if other.len() == 1 && other.as_bytes()[0].is_ascii_lowercase() => {
+            other.to_ascii_uppercase()
+        }
+        other => other.to_owned(),
+    };
+
+    let win_ctrl = if remap_ctrl_to_cmd { has_cmd } else { has_ctrl };
+    let win_meta = if remap_ctrl_to_cmd { has_ctrl } else { has_cmd };
+    let win_alt = has_opt;
+    let win_shift = has_shift;
+
+    let mut parts: Vec<&str> = Vec::with_capacity(5);
+    if win_ctrl {
+        parts.push("Ctrl");
+    }
+    if win_meta {
+        parts.push("Win");
+    }
+    if win_alt {
+        parts.push("Alt");
+    }
+    if win_shift {
+        parts.push("Shift");
+    }
+    if !key_part.is_empty() {
+        parts.push(&key_part);
+    }
+    parts.join("+")
+}
 
 #[derive(Debug, Error)]
 pub enum ShellError {
@@ -330,10 +496,68 @@ mod tests {
         assert_eq!(u.uv_scale, [0.5, 0.5]);
     }
 
+    #[test]
+    fn windows_mapped_shortcut_remaps_cmd_to_ctrl_for_standard_apps() {
+        assert_eq!(format_windows_mapped_shortcut("⌘Z", true), "Ctrl+Z");
+        assert_eq!(format_windows_mapped_shortcut("⇧⌘Z", true), "Ctrl+Shift+Z");
+        assert_eq!(format_windows_mapped_shortcut("⌘C", true), "Ctrl+C");
+        assert_eq!(format_windows_mapped_shortcut("⌘V", true), "Ctrl+V");
+        assert_eq!(format_windows_mapped_shortcut("⌘X", true), "Ctrl+X");
+        assert_eq!(format_windows_mapped_shortcut("⌘A", true), "Ctrl+A");
+        assert_eq!(format_windows_mapped_shortcut("⌥⌘I", true), "Ctrl+Alt+I");
+        assert_eq!(format_windows_mapped_shortcut("⌃⌘F", true), "Ctrl+Win+F");
+        assert_eq!(format_windows_mapped_shortcut("⌘,", true), "Ctrl+,");
+        assert_eq!(format_windows_mapped_shortcut("⌘+", true), "Ctrl++");
+    }
+
+    #[test]
+    fn windows_mapped_shortcut_preserves_raw_ctrl_when_remap_disabled_for_terminals() {
+        assert_eq!(format_windows_mapped_shortcut("⌃C", false), "Ctrl+C");
+        assert_eq!(format_windows_mapped_shortcut("⌃⇧C", false), "Ctrl+Shift+C");
+        assert_eq!(format_windows_mapped_shortcut("⌘C", false), "Win+C");
+        assert_eq!(format_windows_mapped_shortcut("⇧⌘N", false), "Win+Shift+N");
+        assert_eq!(format_windows_mapped_shortcut("⌥⌘K", false), "Win+Alt+K");
+    }
+
+    #[test]
+    fn windows_mapped_shortcut_handles_text_modifiers_special_keys_and_empty_input() {
+        assert_eq!(format_windows_mapped_shortcut("Cmd+Shift+z", true), "Ctrl+Shift+Z");
+        assert_eq!(format_windows_mapped_shortcut("Command+Option+I", true), "Ctrl+Alt+I");
+        assert_eq!(format_windows_mapped_shortcut("Ctrl+C", false), "Ctrl+C");
+        assert_eq!(format_windows_mapped_shortcut("⌘⌫", true), "Ctrl+Backspace");
+        assert_eq!(format_windows_mapped_shortcut("⌘↩", true), "Ctrl+Enter");
+        assert_eq!(format_windows_mapped_shortcut("⌥⎋", true), "Alt+Esc");
+        assert_eq!(format_windows_mapped_shortcut("⇧⇥", true), "Shift+Tab");
+        assert_eq!(format_windows_mapped_shortcut("   ", true), "");
+        assert_eq!(format_windows_mapped_shortcut("", false), "");
+    }
+
+    #[test]
+    fn default_remap_policy_preserves_ctrl_for_terminals_only() {
+        assert!(!default_remap_ctrl_to_cmd_for_bundle("com.apple.Terminal"));
+        assert!(!default_remap_ctrl_to_cmd_for_bundle("Sillicon.Mac.com.googlecode.iterm2"));
+        assert!(!default_remap_ctrl_to_cmd_for_bundle("net.kovidgoyal.kitty"));
+        assert!(default_remap_ctrl_to_cmd_for_bundle("com.apple.Notes"));
+        assert!(default_remap_ctrl_to_cmd_for_bundle("com.apple.Safari"));
+        assert!(default_remap_ctrl_to_cmd_for_bundle("com.apple.dt.Xcode"));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_metal_shell_creates_and_adopts_zero_copy_iosurface_lease() {
         let mut shell = NativeDesktopShell::new().expect("Metal device available on macOS host");
+        let strip_cfg = MacMenuStripConfig {
+            app_name: "备忘录".into(),
+            source_host_name: "Mac Studio".into(),
+            remap_ctrl_to_cmd: true,
+            menu_json: Some(r#"{"items":[{"title":"编辑","enabled":true,"children":[{"title":"拷贝","shortcut":"⌘C","enabled":true,"children":[]}]}]}"#.into()),
+        };
+        shell
+            .configure_window_menu_strip(1, &strip_cfg)
+            .expect("macOS no-op stub succeeds");
+        shell
+            .set_window_menu_strip_visible(1, false)
+            .expect("macOS visibility stub succeeds");
         let raw = sillicon_native_codec::create_synthetic_gpu_surface(
             640,
             360,

@@ -39,6 +39,7 @@ fn main() {
             }
             build.compile("sillicon_native_shell");
             for lib in [
+                "advapi32",
                 "user32",
                 "gdi32",
                 "dwmapi",

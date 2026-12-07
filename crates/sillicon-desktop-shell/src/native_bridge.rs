@@ -9,8 +9,8 @@ use std::ffi::CString;
 use sillicon_wm::{MacWindowId, RectPt, UvRect};
 
 use crate::{
-    DesktopWindowShell, GpuSurfaceHandle, HitTestZone, ShellError, TitlebarHitTester,
-    WindowShellMetadata, ZeroCopySurfaceLease,
+    DesktopWindowShell, GpuSurfaceHandle, HitTestZone, MacMenuStripConfig, ShellError,
+    TitlebarHitTester, WindowShellMetadata, ZeroCopySurfaceLease,
 };
 
 #[repr(C)]
@@ -138,6 +138,21 @@ unsafe extern "C" {
         ctx: *mut sillicon_shell_ctx_t,
         window_id: u64,
         menu_json_utf8: *const c_char,
+    ) -> i32;
+
+    fn sillicon_shell_configure_menu_strip(
+        ctx: *mut sillicon_shell_ctx_t,
+        window_id: u64,
+        app_name_utf8: *const c_char,
+        source_host_utf8: *const c_char,
+        remap_ctrl_to_cmd: bool,
+        menu_json_utf8: *const c_char,
+    ) -> i32;
+
+    fn sillicon_shell_set_menu_strip_visible(
+        ctx: *mut sillicon_shell_ctx_t,
+        window_id: u64,
+        visible: bool,
     ) -> i32;
 
     fn sillicon_shell_present_surface(
@@ -550,6 +565,75 @@ impl NativeDesktopShell {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (window_id, menu_json_utf8);
+            Ok(())
+        }
+    }
+
+    /// Configures the optional Windows 11 floating Acrylic Mac Menu Strip attached to `window_id`
+    /// (no-op on macOS where remote apps use the native system menu bar).
+    pub fn configure_window_menu_strip(
+        &mut self,
+        window_id: MacWindowId,
+        config: &MacMenuStripConfig,
+    ) -> Result<(), ShellError> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            let c_app = CString::new(config.app_name.as_str()).unwrap_or_default();
+            let c_host = CString::new(config.source_host_name.as_str()).unwrap_or_default();
+            let c_json = match config.menu_json.as_deref() {
+                Some(json) => Some(
+                    CString::new(json).map_err(|_| ShellError::NativeCallFailed(-1))?,
+                ),
+                None => None,
+            };
+            let json_ptr = c_json
+                .as_ref()
+                .map_or(core::ptr::null(), |s| s.as_ptr());
+            // SAFETY: `self.ctx`, `c_app`, `c_host`, and optional `c_json` stay valid for the
+            // duration of the synchronous FFI call; the C side copies all string buffers.
+            let rc = unsafe {
+                sillicon_shell_configure_menu_strip(
+                    self.ctx,
+                    window_id,
+                    c_app.as_ptr(),
+                    c_host.as_ptr(),
+                    config.remap_ctrl_to_cmd,
+                    json_ptr,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(ShellError::NativeCallFailed(rc))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (window_id, config);
+            Ok(())
+        }
+    }
+
+    /// Explicitly shows or hides the Windows 11 floating Acrylic Mac Menu Strip for `window_id`
+    /// (no-op on macOS).
+    pub fn set_window_menu_strip_visible(
+        &mut self,
+        window_id: MacWindowId,
+        visible: bool,
+    ) -> Result<(), ShellError> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            // SAFETY: `self.ctx` is valid for the lifetime of `NativeDesktopShell`.
+            let rc = unsafe { sillicon_shell_set_menu_strip_visible(self.ctx, window_id, visible) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(ShellError::NativeCallFailed(rc))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (window_id, visible);
             Ok(())
         }
     }

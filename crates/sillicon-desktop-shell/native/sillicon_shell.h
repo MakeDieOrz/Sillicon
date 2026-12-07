@@ -154,6 +154,30 @@ int32_t sillicon_shell_show_native_menu(
 );
 
 /**
+ * Configures the Windows 11 floating Acrylic Mac Menu Strip docked above a seamless window.
+ * No-op (returns 0) on macOS where remote apps integrate with the native system menu bar.
+ * Pass NULL for `menu_json_utf8` to keep the currently cached menu tree unchanged.
+ */
+int32_t sillicon_shell_configure_menu_strip(
+    sillicon_shell_ctx_t* ctx,
+    uint64_t              window_id,
+    const char*           app_name_utf8,
+    const char*           source_host_utf8,
+    bool                  remap_ctrl_to_cmd,
+    const char*           menu_json_utf8
+);
+
+/**
+ * Explicitly shows or hides the Windows 11 floating Acrylic Mac Menu Strip for `window_id`.
+ * No-op (returns 0) on macOS.
+ */
+int32_t sillicon_shell_set_menu_strip_visible(
+    sillicon_shell_ctx_t* ctx,
+    uint64_t              window_id,
+    bool                  visible
+);
+
+/**
  * Presents a zero-copy GPU surface (`IOSurfaceID` / `CVPixelBufferRef` on macOS,
  * DXGI shared `HANDLE` on Windows) into all visible windows belonging to `virtual_display_id`.
  */
