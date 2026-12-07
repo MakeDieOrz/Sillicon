@@ -1,0 +1,34 @@
+[package]
+name = "sillicon-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Sillicon Multi-Window Console UI, Seamless Coherence Host & CLI"
+
+[[bin]]
+name = "sillicon"
+path = "src/main.rs"
+
+[[bin]]
+name = "sillicon-cli"
+path = "src/bin/sillicon_cli.rs"
+
+[dependencies]
+sillicon-native-codec.workspace = true
+sillicon-proto.workspace = true
+sillicon-bus.workspace = true
+sillicon-wm.workspace = true
+sillicon-desktop-shell.workspace = true
+eframe.workspace = true
+egui.workspace = true
+ab_glyph.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
