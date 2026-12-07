@@ -146,10 +146,7 @@ fn main() -> ExitCode {
         .with_min_inner_size([600.0, 520.0]);
 
     if cfg!(target_os = "macos") && platform_ui == PlatformUi::MacOs {
-        viewport = viewport
-            .with_fullsize_content_view(true)
-            .with_title_shown(false)
-            .with_titlebar_shown(true);
+        viewport = viewport.with_title_shown(false);
     }
 
     let options = eframe::NativeOptions {

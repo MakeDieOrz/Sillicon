@@ -1112,17 +1112,11 @@ pub fn mac_sidebar_row(
         return resp.on_hover_text(label);
     }
 
-    ui.painter().text(
-        pos2(rect.left() + 31.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.0),
-        tok.label_primary,
-    );
-
+    let mut trailing_reserve = 8.0_f32;
     match trailing {
         SidebarTrailing::None => {}
         SidebarTrailing::GreenDot => {
+            trailing_reserve = 20.0;
             ui.painter().circle_filled(
                 pos2(rect.right() - 10.0, rect.center().y),
                 3.5,
@@ -1130,23 +1124,45 @@ pub fn mac_sidebar_row(
             );
         }
         SidebarTrailing::MutedText(txt) => {
-            ui.painter().text(
-                pos2(rect.right() - 8.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                txt,
+            let galley = ui.painter().layout_no_wrap(
+                txt.to_owned(),
                 FontId::proportional(11.5),
+                tok.label_tertiary,
+            );
+            trailing_reserve = galley.size().x + 14.0;
+            ui.painter().galley(
+                pos2(rect.right() - 8.0 - galley.size().x, rect.center().y - galley.size().y * 0.5),
+                galley,
                 tok.label_tertiary,
             );
         }
         SidebarTrailing::AccentText(txt) => {
-            ui.painter().text(
-                pos2(rect.right() - 8.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                txt,
+            let galley = ui.painter().layout_no_wrap(
+                txt.to_owned(),
                 FontId::proportional(11.5),
                 tok.accent,
             );
+            trailing_reserve = galley.size().x + 14.0;
+            ui.painter().galley(
+                pos2(rect.right() - 8.0 - galley.size().x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                tok.accent,
+            );
         }
+    }
+
+    let label_left = rect.left() + 31.0;
+    let max_label_w = (rect.right() - trailing_reserve - label_left).max(16.0);
+    if paint_elided_row_label(
+        ui,
+        label_left,
+        rect.center().y,
+        max_label_w,
+        label,
+        FontId::proportional(13.0),
+        tok.label_primary,
+    ) {
+        return resp.on_hover_text(label);
     }
 
     resp
@@ -1510,17 +1526,11 @@ pub fn fluent_nav_item(
         return resp.on_hover_text(label);
     }
 
-    ui.painter().text(
-        pos2(rect.left() + 38.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.5),
-        tok.text_primary,
-    );
-
+    let mut trailing_reserve = 10.0_f32;
     match trailing {
         SidebarTrailing::None => {}
         SidebarTrailing::GreenDot => {
+            trailing_reserve = 22.0;
             ui.painter().circle_filled(
                 pos2(rect.right() - 12.0, rect.center().y),
                 3.5,
@@ -1528,23 +1538,45 @@ pub fn fluent_nav_item(
             );
         }
         SidebarTrailing::MutedText(txt) => {
-            ui.painter().text(
-                pos2(rect.right() - 10.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                txt,
+            let galley = ui.painter().layout_no_wrap(
+                txt.to_owned(),
                 FontId::proportional(12.0),
+                tok.text_tertiary,
+            );
+            trailing_reserve = galley.size().x + 16.0;
+            ui.painter().galley(
+                pos2(rect.right() - 10.0 - galley.size().x, rect.center().y - galley.size().y * 0.5),
+                galley,
                 tok.text_tertiary,
             );
         }
         SidebarTrailing::AccentText(txt) => {
-            ui.painter().text(
-                pos2(rect.right() - 10.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                txt,
+            let galley = ui.painter().layout_no_wrap(
+                txt.to_owned(),
                 FontId::proportional(12.0),
                 tok.accent,
             );
+            trailing_reserve = galley.size().x + 16.0;
+            ui.painter().galley(
+                pos2(rect.right() - 10.0 - galley.size().x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                tok.accent,
+            );
         }
+    }
+
+    let label_left = rect.left() + 38.0;
+    let max_label_w = (rect.right() - trailing_reserve - label_left).max(16.0);
+    if paint_elided_row_label(
+        ui,
+        label_left,
+        rect.center().y,
+        max_label_w,
+        label,
+        FontId::proportional(13.5),
+        tok.text_primary,
+    ) {
+        return resp.on_hover_text(label);
     }
 
     resp
@@ -1921,6 +1953,46 @@ pub fn fluent_divider(ui: &mut Ui, tok: &FluentTokens) {
 pub fn truncated_label(ui: &mut Ui, text: RichText, hover_full: &str) -> Response {
     ui.add(egui::Label::new(text).truncate())
         .on_hover_text(hover_full)
+}
+
+fn paint_elided_row_label(
+    ui: &Ui,
+    left_x: f32,
+    center_y: f32,
+    max_w: f32,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> bool {
+    let full = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_w {
+        ui.painter().galley(
+            pos2(left_x, center_y - full.size().y * 0.5),
+            full,
+            color,
+        );
+        return false;
+    }
+
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let candidate: String = chars.iter().collect::<String>() + "…";
+        let galley = ui
+            .painter()
+            .layout_no_wrap(candidate, font.clone(), color);
+        if galley.size().x <= max_w || chars.is_empty() {
+            ui.painter().galley(
+                pos2(left_x, center_y - galley.size().y * 0.5),
+                galley,
+                color,
+            );
+            return true;
+        }
+    }
+    true
 }
 
 /// Centers content with max width `max_w` (per spec §5: max width 880 with centered gutters).

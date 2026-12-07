@@ -74,7 +74,7 @@ fn render_macos_sidebar(
     collapsed: bool,
 ) {
     let width = if collapsed { 56.0 } else { 220.0 };
-    let top_pad = if cfg!(target_os = "macos") { 38 } else { 14 };
+    let top_pad = 14;
     let sidebar_frame = egui::Frame::new()
         .fill(tok.sidebar_bg)
         .inner_margin(Margin {
