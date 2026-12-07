@@ -298,4 +298,70 @@ struct SilliconAgentTests {
         #expect(AccessibilityInspector.formatShortcut(cmdChar: "s", modifiers: 0x01) == "⇧⌘S")
         #expect(AccessibilityInspector.formatShortcut(cmdChar: "n", modifiers: 0) == "⌘N")
     }
+
+    @Test("Formats pairing codes into 3+3 tabular groups and digit-only clipboard strings")
+    func formatsPairingCodeThreeByThree() {
+        #expect(PairingCodeFormatter.formatThreeByThree("482913") == "482 913")
+        #expect(PairingCodeFormatter.formatThreeByThree("742-918") == "742 918")
+        #expect(PairingCodeFormatter.formatThreeByThree(" 482  913 ") == "482 913")
+        #expect(PairingCodeFormatter.formatThreeByThree("12345") == "123 45")
+        #expect(PairingCodeFormatter.formatThreeByThree("789") == "789")
+        #expect(PairingCodeFormatter.formatThreeByThree(" custom ") == "custom")
+
+        #expect(PairingCodeFormatter.clipboardString("742-918") == "742918")
+        #expect(PairingCodeFormatter.clipboardString("482 913") == "482913")
+        #expect(PairingCodeFormatter.clipboardString(" custom ") == "custom")
+    }
+
+    @Test("Tracks MenuBar host state formatting and sharing/client transitions")
+    @MainActor
+    func tracksMenuBarHostStateTransitions() {
+        let runner = MenuBarHostRunner(
+            tcpPort: 5950,
+            pairingCode: "482-913",
+            hostName: "Mac mini"
+        )
+        let state = runner.state
+
+        #expect(MenuBarPopoverMetrics.popoverWidth == 300)
+        #expect(state.isSharingEnabled == true)
+        #expect(state.sharingSubtitle == "共享中")
+        #expect(state.statusItemToolTip == "Sillicon · 共享中")
+        #expect(state.formattedPairingCode == "482 913")
+        #expect(state.clipboardPairingCode == "482913")
+        #expect(state.clientStatus == .waiting(availableWindowCount: 0))
+        #expect(state.clientStatusTitle == "等待连接")
+        #expect(state.clientStatusDetail == nil)
+
+        // Updating available window count keeps waiting status with count detail
+        state.updateAvailableWindowCount(4)
+        #expect(state.clientStatus == .waiting(availableWindowCount: 4))
+        #expect(state.clientStatusTitle == "等待连接")
+        #expect(state.clientStatusDetail == "4 个窗口")
+
+        // Connecting a remote client surfaces client name and shared window count
+        state.updateConnectedClient(name: "ThinkPad X1 Carbon", windowCount: 3)
+        #expect(state.clientStatus == .connected(clientName: "ThinkPad X1 Carbon", sharedWindowCount: 3))
+        #expect(state.clientStatusTitle == "ThinkPad X1 Carbon")
+        #expect(state.clientStatusDetail == "3 个窗口")
+
+        // Toggling sharing off clears active client and updates copy/tooltip cleanly
+        state.setSharingEnabled(false)
+        #expect(state.isSharingEnabled == false)
+        #expect(state.sharingSubtitle == "已关闭")
+        #expect(state.statusItemToolTip == "Sillicon · 已关闭")
+        #expect(state.connectedClientName == nil)
+        #expect(state.connectedWindowCount == 0)
+        #expect(state.clientStatus == .stopped)
+        #expect(state.clientStatusTitle == "已关闭")
+        #expect(state.clientStatusDetail == nil)
+
+        // Re-enabling sharing returns to waiting state cleanly
+        state.setSharingEnabled(true)
+        #expect(state.isSharingEnabled == true)
+        #expect(state.sharingSubtitle == "共享中")
+        #expect(state.clientStatus == .waiting(availableWindowCount: 4))
+        #expect(state.clientStatusTitle == "等待连接")
+        #expect(state.clientStatusDetail == "4 个窗口")
+    }
 }
