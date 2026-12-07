@@ -9,6 +9,8 @@ mod ui;
 
 use std::process::ExitCode;
 
+use crate::theme::PlatformUi;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
 
@@ -115,22 +117,51 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Optional QA / preview CLI flags
+    let mut platform_ui = PlatformUi::current();
+    let mut demo_mode = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--preview-platform" if i + 1 < args.len() => {
+                if let Some(parsed) = PlatformUi::from_arg(&args[i + 1]) {
+                    platform_ui = parsed;
+                }
+                i += 2;
+            }
+            "--demo" => {
+                demo_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
     let lang = i18n::Language::detect_system();
-    let t = i18n::strings(lang);
+    let t = i18n::strings_for(lang, platform_ui);
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(t.win_hub_title)
+        .with_inner_size([1020.0, 680.0])
+        .with_min_inner_size([600.0, 520.0]);
+
+    if cfg!(target_os = "macos") && platform_ui == PlatformUi::MacOs {
+        viewport = viewport
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(true);
+    }
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title(t.win_hub_title)
-            .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([860.0, 560.0]),
+        viewport,
         ..Default::default()
     };
 
     if let Err(err) = eframe::run_native(
         t.win_hub_title,
         options,
-        Box::new(|cc| Ok(Box::new(ui::SilliconConsoleApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ui::SilliconConsoleApp::new(cc, platform_ui, demo_mode)))),
     ) {
         eprintln!("Failed to launch Sillicon Console UI: {err}");
         return ExitCode::FAILURE;

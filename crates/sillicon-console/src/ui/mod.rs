@@ -1,54 +1,113 @@
+pub mod common;
+pub mod fluent_view;
+pub mod mac_view;
+
+#[cfg(feature = "dev-tools")]
 pub mod host_policy;
-pub mod hub;
+#[cfg(feature = "dev-tools")]
 pub mod slot_inspector;
+#[cfg(feature = "dev-tools")]
 pub mod telemetry_monitor;
 
 use eframe::egui;
 use sillicon_proto::AuthMechanism;
 use sillicon_proto::discovery::DiscoveredHost;
 
-use crate::config::{PersistedBundleRule, PersistedConsoleConfig};
-use crate::i18n::{Language, strings};
-use crate::session::{BundleRemapRule, ConsoleRuntime, HostProfile, detect_local_lan_ipv4};
-use crate::theme::{StudioThemeMode, apply_studio_visuals};
+use crate::config::{PersistedBundleRule, PersistedConsoleConfig, PersistedQualityMode};
+use crate::i18n::{Language, strings_for};
+use crate::session::{BundleRemapRule, ConsoleRuntime, ConsoleSharedSnapshot, HostProfile};
+#[cfg(target_os = "macos")]
+use crate::session::detect_local_lan_ipv4;
+#[cfg(feature = "dev-tools")]
+use crate::theme::StudioPalette;
+use crate::theme::{
+    PlatformUi, StudioThemeMode, apply_fluent_visuals, apply_mac_visuals, resolve_is_dark,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MainTab {
     ConnectMac,
+    #[cfg(target_os = "macos")]
     ShareThisMac,
     Settings,
 }
 
-/// Main `eframe::App` hosting the redesigned Sillicon Studio + 3 detached OS windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacSettingsTab {
+    General,
+    #[cfg(target_os = "macos")]
+    Sharing,
+}
+
+/// Main `eframe::App` hosting the redesigned macOS HIG & Windows 11 Fluent 2 UI.
 pub struct SilliconConsoleApp {
+    pub platform_ui: PlatformUi,
+    pub demo_mode: bool,
     pub lang: Language,
     pub active_tab: MainTab,
     pub runtime: ConsoleRuntime,
     pub theme_mode: StudioThemeMode,
+    pub quality_mode: PersistedQualityMode,
+    pub launch_at_login: bool,
+    pub show_in_menu_bar: bool,
+    pub remap_ctrl_to_cmd_enabled: bool,
+    pub default_other_apps_remap: bool,
     pub profiles: Vec<HostProfile>,
     pub selected_profile_idx: usize,
     pub auth_mech: AuthMechanism,
     pub password_input: String,
     pub host_port_input: u16,
     pub host_password_input: String,
+    #[cfg(target_os = "macos")]
     pub lan_ipv4: String,
+    #[cfg(target_os = "macos")]
+    pub local_computer_name: String,
     pub copied_toast_msg: Option<(String, std::time::Instant)>,
     pub window_search_query: String,
-    pub show_advanced_connect: bool,
-    pub show_advanced_share: bool,
-    pub show_launch_app_drawer: bool,
-    pub launch_app_input: String,
-    pub selected_discovered_host_id: Option<String>,
     pub quick_pair_code: String,
     pub focus_quick_pair: bool,
-    pub new_window_title: String,
-    pub new_window_bundle: String,
-    pub selected_window_id: Option<u64>,
-    pub wire_log_priority_filter: Option<sillicon_bus::PriorityClass>,
-    pub open_slot_inspector: bool,
-    pub open_telemetry_monitor: bool,
-    pub open_host_policy: bool,
+
+    // Modals & platform-specific UI disclosure state
+    pub show_add_address_modal: bool,
+    pub add_address_input: String,
+    pub add_code_input: String,
+    pub add_name_input: String,
+    pub add_port_input: u16,
+    pub add_advanced_open: bool,
+    pub pairing_modal_host: Option<DiscoveredHost>,
+    pub show_all_apps_modal: bool,
+    pub all_apps_query: String,
+    pub show_add_rule_modal: bool,
+
+    // macOS `⌘,` Settings viewport & disclosure
+    pub open_macos_settings: bool,
+    pub macos_settings_tab: MacSettingsTab,
+    pub mac_diag_expanded: bool,
+
+    // Windows InfoBar & SettingsExpander state
+    pub win_infobar_host_id: Option<String>,
+    pub win_infobar_dismissed_id: Option<String>,
+    pub win_keyboard_expanded: bool,
+    pub win_diag_expanded: bool,
+
     pub app_icon_textures: std::collections::HashMap<String, egui::TextureHandle>,
+
+    // Dev-tools only state (not compiled in default release builds)
+    #[cfg(feature = "dev-tools")]
+    pub new_window_title: String,
+    #[cfg(feature = "dev-tools")]
+    pub new_window_bundle: String,
+    #[cfg(feature = "dev-tools")]
+    pub selected_window_id: Option<u64>,
+    #[cfg(feature = "dev-tools")]
+    pub wire_log_priority_filter: Option<sillicon_bus::PriorityClass>,
+    #[cfg(feature = "dev-tools")]
+    pub open_slot_inspector: bool,
+    #[cfg(feature = "dev-tools")]
+    pub open_telemetry_monitor: bool,
+    #[cfg(feature = "dev-tools")]
+    pub open_host_policy: bool,
+
     last_title_lang: Option<Language>,
     last_tick: std::time::Instant,
     last_saved_config: PersistedConsoleConfig,
@@ -58,6 +117,7 @@ pub struct SilliconConsoleApp {
 impl std::fmt::Debug for SilliconConsoleApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SilliconConsoleApp")
+            .field("platform_ui", &self.platform_ui)
             .field("lang", &self.lang)
             .field("active_tab", &self.active_tab)
             .finish()
@@ -65,7 +125,11 @@ impl std::fmt::Debug for SilliconConsoleApp {
 }
 
 impl SilliconConsoleApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        platform_ui: PlatformUi,
+        demo_mode: bool,
+    ) -> Self {
         crate::fonts::install_cjk_fonts(&cc.egui_ctx);
         let cfg = PersistedConsoleConfig::load_default();
         let lang = cfg
@@ -75,7 +139,7 @@ impl SilliconConsoleApp {
         let theme_mode = cfg
             .theme_mode
             .map(Into::into)
-            .unwrap_or(StudioThemeMode::ObsidianDark);
+            .unwrap_or(StudioThemeMode::FollowSystem);
 
         let mut runtime = ConsoleRuntime::new();
         runtime.touch_tier = cfg.touch_tier;
@@ -94,7 +158,9 @@ impl SilliconConsoleApp {
                 .collect();
         }
 
+        #[cfg(feature = "dev-tools")]
         let first_wid = runtime.windows.first().map(|w| w.window_id);
+
         let initial_code = cfg
             .fixed_pairing_code
             .clone()
@@ -106,17 +172,19 @@ impl SilliconConsoleApp {
             5950
         };
 
-        let mut profiles = if cfg.profiles.is_empty() {
-            HostProfile::default_profiles(lang)
-        } else {
-            cfg.profiles.clone()
-        };
-        if !profiles.iter().any(|p| p.is_local_loopback) {
+        let show_demo = demo_mode || cfg!(feature = "dev-tools");
+        let mut profiles: Vec<HostProfile> = cfg
+            .profiles
+            .into_iter()
+            .filter(|p| !p.is_local_loopback || show_demo)
+            .collect();
+        if show_demo && !profiles.iter().any(|p| p.is_local_loopback) {
             let defaults = HostProfile::default_profiles(lang);
             if let Some(loop_prof) = defaults.into_iter().find(|p| p.is_local_loopback) {
                 profiles.insert(0, loop_prof);
             }
         }
+
         let selected_profile_idx = cfg
             .selected_profile_id
             .as_deref()
@@ -125,34 +193,69 @@ impl SilliconConsoleApp {
             .unwrap_or(0);
 
         let mut app = Self {
+            platform_ui,
+            demo_mode,
             lang,
             active_tab: MainTab::ConnectMac,
             runtime,
             theme_mode,
+            quality_mode: cfg.quality_mode,
+            launch_at_login: cfg.launch_at_login,
+            show_in_menu_bar: cfg.show_in_menu_bar,
+            remap_ctrl_to_cmd_enabled: cfg.remap_ctrl_to_cmd_enabled,
+            default_other_apps_remap: cfg.default_other_apps_remap,
             profiles,
             selected_profile_idx,
             auth_mech: cfg.auth_mech,
             password_input: String::new(),
             host_port_input,
             host_password_input: initial_code,
+            #[cfg(target_os = "macos")]
             lan_ipv4: detect_local_lan_ipv4(),
+            #[cfg(target_os = "macos")]
+            local_computer_name: common::detect_local_computer_name(),
             copied_toast_msg: None,
             window_search_query: String::new(),
-            show_advanced_connect: false,
-            show_advanced_share: false,
-            show_launch_app_drawer: false,
-            launch_app_input: String::new(),
-            selected_discovered_host_id: None,
             quick_pair_code: String::new(),
             focus_quick_pair: false,
-            new_window_title: "Xcode 27 — Sillicon".into(),
-            new_window_bundle: "com.apple.dt.Xcode".into(),
-            selected_window_id: first_wid,
-            wire_log_priority_filter: None,
-            open_slot_inspector: false,
-            open_telemetry_monitor: false,
-            open_host_policy: false,
+
+            show_add_address_modal: false,
+            add_address_input: String::new(),
+            add_code_input: String::new(),
+            add_name_input: String::new(),
+            add_port_input: 5950,
+            add_advanced_open: false,
+            pairing_modal_host: None,
+            show_all_apps_modal: false,
+            all_apps_query: String::new(),
+            show_add_rule_modal: false,
+
+            open_macos_settings: false,
+            macos_settings_tab: MacSettingsTab::General,
+            mac_diag_expanded: false,
+
+            win_infobar_host_id: None,
+            win_infobar_dismissed_id: None,
+            win_keyboard_expanded: true,
+            win_diag_expanded: false,
+
             app_icon_textures: std::collections::HashMap::new(),
+
+            #[cfg(feature = "dev-tools")]
+            new_window_title: "Xcode 27 — Sillicon".into(),
+            #[cfg(feature = "dev-tools")]
+            new_window_bundle: "com.apple.dt.Xcode".into(),
+            #[cfg(feature = "dev-tools")]
+            selected_window_id: first_wid,
+            #[cfg(feature = "dev-tools")]
+            wire_log_priority_filter: None,
+            #[cfg(feature = "dev-tools")]
+            open_slot_inspector: false,
+            #[cfg(feature = "dev-tools")]
+            open_telemetry_monitor: false,
+            #[cfg(feature = "dev-tools")]
+            open_host_policy: false,
+
             last_title_lang: None,
             last_tick: std::time::Instant::now(),
             last_saved_config: PersistedConsoleConfig::default(),
@@ -162,15 +265,111 @@ impl SilliconConsoleApp {
         app
     }
 
+    pub fn visible_profile_indices(&self) -> Vec<usize> {
+        let show_demo = self.demo_mode || cfg!(feature = "dev-tools");
+        self.profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| !p.is_local_loopback || show_demo)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn current_selected_profile(&self) -> Option<&HostProfile> {
+        let show_demo = self.demo_mode || cfg!(feature = "dev-tools");
+        self.profiles
+            .get(self.selected_profile_idx)
+            .filter(|p| !p.is_local_loopback || show_demo)
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|p| !p.is_local_loopback || show_demo)
+            })
+    }
+
+    pub fn active_mac_display_name(&self, snap: &ConsoleSharedSnapshot) -> String {
+        if let Some(p) = self.current_selected_profile() {
+            return p.label.clone();
+        }
+        if let Some(addr) = &snap.connected_remote_addr {
+            return addr.clone();
+        }
+        "Sillicon".to_owned()
+    }
+
+    pub fn open_add_address_sheet(&mut self) {
+        self.show_add_address_modal = true;
+        self.add_address_input.clear();
+        self.add_code_input.clear();
+        self.add_name_input.clear();
+        self.add_port_input = 5950;
+        self.add_advanced_open = false;
+    }
+
+    pub fn submit_add_by_address(&mut self) {
+        let addr = self.add_address_input.trim().to_owned();
+        if addr.is_empty() {
+            return;
+        }
+        let label = if self.add_name_input.trim().is_empty() {
+            addr.clone()
+        } else {
+            self.add_name_input.trim().to_owned()
+        };
+        let port = self.add_port_input.max(1);
+        let id = format!("manual-{addr}-{port}");
+        let prof = if let Some(pos) = self.profiles.iter().position(|p| p.id == id) {
+            self.profiles[pos].label = label;
+            self.profiles[pos].address = addr;
+            self.profiles[pos].port = port;
+            self.selected_profile_idx = pos;
+            self.profiles[pos].clone()
+        } else {
+            let p = HostProfile {
+                id,
+                label,
+                address: addr,
+                port,
+                username: "sillicon".into(),
+                track_hint: sillicon_proto::HostTrack::AppleSiliconNative,
+                is_local_loopback: false,
+            };
+            self.profiles.push(p.clone());
+            self.selected_profile_idx = self.profiles.len() - 1;
+            p
+        };
+        self.active_tab = MainTab::ConnectMac;
+        let code = self.add_code_input.trim().to_owned();
+        self.password_input = code.clone();
+        self.show_add_address_modal = false;
+        if !code.is_empty() {
+            self.runtime.connect_session(&prof, self.auth_mech, &code);
+        }
+    }
+
+    pub fn remove_profile(&mut self, idx: usize) {
+        if idx < self.profiles.len() {
+            self.profiles.remove(idx);
+            if self.selected_profile_idx >= self.profiles.len() {
+                self.selected_profile_idx = self.profiles.len().saturating_sub(1);
+            }
+        }
+    }
+
     pub fn to_persisted_config(&self) -> PersistedConsoleConfig {
         PersistedConsoleConfig {
             version: 1,
             language: Some(self.lang.into()),
             theme_mode: Some(self.theme_mode.into()),
-            profiles: self.profiles.clone(),
-            selected_profile_id: self
+            profiles: self
                 .profiles
-                .get(self.selected_profile_idx)
+                .iter()
+                .filter(|p| !p.is_local_loopback)
+                .cloned()
+                .collect(),
+            selected_profile_id: self
+                .current_selected_profile()
+                .filter(|p| !p.is_local_loopback)
                 .map(|p| p.id.clone()),
             auth_mech: self.auth_mech,
             host_port: self.host_port_input,
@@ -188,6 +387,11 @@ impl SilliconConsoleApp {
             virtual_smb_drive: self.runtime.virtual_smb_drive,
             audio_enabled: self.runtime.audio_enabled,
             headless_virtual_display: self.runtime.headless_virtual_display,
+            launch_at_login: self.launch_at_login,
+            show_in_menu_bar: self.show_in_menu_bar,
+            quality_mode: self.quality_mode,
+            remap_ctrl_to_cmd_enabled: self.remap_ctrl_to_cmd_enabled,
+            default_other_apps_remap: self.default_other_apps_remap,
         }
     }
 
@@ -200,15 +404,9 @@ impl SilliconConsoleApp {
         for prof in &mut self.profiles {
             if prof.id == "local-loopback" {
                 prof.label = if is_zh {
-                    "本机单机体验（无需第二台 Mac）".into()
+                    "本机演示 (Demo)".into()
                 } else {
-                    "Local Demo (This Mac)".into()
-                };
-            } else if prof.id == "mac-lan" {
-                prof.label = if is_zh {
-                    "我的局域网 Mac".into()
-                } else {
-                    "My Mac (LAN)".into()
+                    "Local Demo".into()
                 };
             }
         }
@@ -219,6 +417,7 @@ impl SilliconConsoleApp {
         let ip_str = d.source_ip.to_string();
         let host_id = format!("lan-{}", d.beacon.host_id);
         let profile = if let Some(pos) = self.profiles.iter().position(|p| p.id == host_id) {
+            self.profiles[pos].label = d.beacon.host_name.clone();
             self.profiles[pos].address = ip_str;
             self.profiles[pos].port = d.beacon.tcp_port;
             self.profiles[pos].track_hint = d.beacon.host_track;
@@ -227,7 +426,7 @@ impl SilliconConsoleApp {
         } else {
             let p = HostProfile {
                 id: host_id,
-                label: format!("{} ({})", d.beacon.host_name, ip_str),
+                label: d.beacon.host_name.clone(),
                 address: ip_str,
                 port: d.beacon.tcp_port,
                 username: "sillicon".into(),
@@ -262,13 +461,20 @@ impl eframe::App for SilliconConsoleApp {
         }
         self.runtime.sync_remote_windows_if_updated();
 
-        let t = strings(self.lang);
+        let t = strings_for(self.lang, self.platform_ui);
         if self.last_title_lang != Some(self.lang) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(t.win_hub_title.to_owned()));
             self.last_title_lang = Some(self.lang);
         }
 
-        let pal = apply_studio_visuals(ctx, self.theme_mode);
+        // Standard macOS `⌘,` opens the separate Settings viewport
+        if self.platform_ui == PlatformUi::MacOs
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Comma))
+        {
+            self.open_macos_settings = true;
+        }
+
+        let is_dark = resolve_is_dark(ctx, self.theme_mode);
         let snap = self.runtime.snapshot();
 
         if snap.connected || self.runtime.viewport_debounce_pending {
@@ -277,94 +483,57 @@ impl eframe::App for SilliconConsoleApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
-        hub::render_hub_window(self, ctx, &pal, &snap, t);
+        match self.platform_ui {
+            PlatformUi::MacOs => {
+                let tok = apply_mac_visuals(ctx, is_dark);
+                mac_view::render_macos_main_window(self, ctx, &tok, &snap, t);
 
-        if self.open_slot_inspector {
-            let mut keep_open = true;
-            let vp_id = egui::ViewportId::from_hash_of("sillicon_slot_topology_inspector");
-            let builder = egui::ViewportBuilder::default()
-                .with_title(t.win_slot_title)
-                .with_inner_size([920.0, 680.0])
-                .with_min_inner_size([680.0, 500.0]);
-            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
-                let _ = apply_studio_visuals(vp_ctx, self.theme_mode);
-                if vp_ctx.input(|i| i.viewport().close_requested()) {
-                    keep_open = false;
-                }
-                if class == egui::ViewportClass::Embedded {
-                    egui::Window::new(t.win_slot_title)
-                        .open(&mut keep_open)
-                        .show(vp_ctx, |ui| {
-                            slot_inspector::render_contents(self, ui, &pal, &snap, t);
-                        });
-                } else {
-                    egui::CentralPanel::default().show(vp_ctx, |ui| {
-                        slot_inspector::render_contents(self, ui, &pal, &snap, t);
+                if self.open_macos_settings {
+                    let mut keep_open = true;
+                    let vp_id = egui::ViewportId::from_hash_of("sillicon_macos_settings_vp");
+                    let builder = egui::ViewportBuilder::default()
+                        .with_title(t.win_settings_title)
+                        .with_inner_size([520.0, 620.0])
+                        .with_min_inner_size([460.0, 500.0]);
+                    ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+                        let vp_tok = apply_mac_visuals(vp_ctx, is_dark);
+                        if vp_ctx.input(|i| i.viewport().close_requested()) {
+                            keep_open = false;
+                        }
+                        if class == egui::ViewportClass::Embedded {
+                            egui::Window::new(t.win_settings_title)
+                                .open(&mut keep_open)
+                                .show(vp_ctx, |ui| {
+                                    mac_view::render_macos_settings_contents(
+                                        self, ui, &vp_tok, &snap, t,
+                                    );
+                                });
+                        } else {
+                            let frame = egui::Frame::new()
+                                .fill(vp_tok.window_bg)
+                                .inner_margin(egui::Margin::ZERO);
+                            egui::CentralPanel::default()
+                                .frame(frame)
+                                .show(vp_ctx, |ui| {
+                                    mac_view::render_macos_settings_contents(
+                                        self, ui, &vp_tok, &snap, t,
+                                    );
+                                });
+                        }
                     });
+                    if !keep_open {
+                        self.open_macos_settings = false;
+                    }
                 }
-            });
-            if !keep_open {
-                self.open_slot_inspector = false;
+            }
+            PlatformUi::Windows => {
+                let tok = apply_fluent_visuals(ctx, is_dark);
+                fluent_view::render_fluent_main_window(self, ctx, &tok, &snap, t);
             }
         }
 
-        if self.open_telemetry_monitor {
-            let mut keep_open = true;
-            let vp_id = egui::ViewportId::from_hash_of("sillicon_quic_vram_monitor");
-            let builder = egui::ViewportBuilder::default()
-                .with_title(t.win_telemetry_title)
-                .with_inner_size([840.0, 620.0])
-                .with_min_inner_size([620.0, 440.0]);
-            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
-                let _ = apply_studio_visuals(vp_ctx, self.theme_mode);
-                if vp_ctx.input(|i| i.viewport().close_requested()) {
-                    keep_open = false;
-                }
-                if class == egui::ViewportClass::Embedded {
-                    egui::Window::new(t.win_telemetry_title)
-                        .open(&mut keep_open)
-                        .show(vp_ctx, |ui| {
-                            telemetry_monitor::render_contents(self, ui, &pal, &snap, t);
-                        });
-                } else {
-                    egui::CentralPanel::default().show(vp_ctx, |ui| {
-                        telemetry_monitor::render_contents(self, ui, &pal, &snap, t);
-                    });
-                }
-            });
-            if !keep_open {
-                self.open_telemetry_monitor = false;
-            }
-        }
-
-        if self.open_host_policy {
-            let mut keep_open = true;
-            let vp_id = egui::ViewportId::from_hash_of("sillicon_host_input_policy");
-            let builder = egui::ViewportBuilder::default()
-                .with_title(t.win_policy_title)
-                .with_inner_size([780.0, 600.0])
-                .with_min_inner_size([580.0, 440.0]);
-            ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
-                let _ = apply_studio_visuals(vp_ctx, self.theme_mode);
-                if vp_ctx.input(|i| i.viewport().close_requested()) {
-                    keep_open = false;
-                }
-                if class == egui::ViewportClass::Embedded {
-                    egui::Window::new(t.win_policy_title)
-                        .open(&mut keep_open)
-                        .show(vp_ctx, |ui| {
-                            host_policy::render_contents(self, ui, &pal, &snap, t);
-                        });
-                } else {
-                    egui::CentralPanel::default().show(vp_ctx, |ui| {
-                        host_policy::render_contents(self, ui, &pal, &snap, t);
-                    });
-                }
-            });
-            if !keep_open {
-                self.open_host_policy = false;
-            }
-        }
+        #[cfg(feature = "dev-tools")]
+        render_dev_tools_viewports(self, ctx, is_dark, &snap, t);
 
         let cur_cfg = self.to_persisted_config();
         if cur_cfg != self.last_saved_config {
@@ -381,41 +550,100 @@ impl eframe::App for SilliconConsoleApp {
     }
 }
 
-pub fn format_codec_label(
-    snap: &crate::session::ConsoleSharedSnapshot,
-    lang: Language,
-) -> &'static str {
-    let is_zh = lang == Language::ZhCn;
-    match snap.negotiated_profile.as_ref().map(|p| p.video_codec) {
-        Some(sillicon_proto::NegotiatedVideoCodec::HevcRext444_10Bit) => {
-            if is_zh { "HEVC 4:4:4 原画 (10-bit)" } else { "HEVC 4:4:4 (10-bit)" }
-        }
-        Some(sillicon_proto::NegotiatedVideoCodec::HevcRext444_8Bit) => {
-            if is_zh { "HEVC 4:4:4 原画" } else { "HEVC 4:4:4 (8-bit)" }
-        }
-        Some(sillicon_proto::NegotiatedVideoCodec::HevcMain420Nv12) => {
-            if is_zh { "HEVC 4:2:0 硬解" } else { "HEVC 4:2:0 (NV12)" }
-        }
-        Some(sillicon_proto::NegotiatedVideoCodec::AvcHigh420Nv12) => {
-            if is_zh { "H.264 4:2:0 硬解" } else { "H.264 4:2:0" }
-        }
-        None => {
-            if is_zh { "等待协商" } else { "Pending" }
+#[cfg(feature = "dev-tools")]
+fn render_dev_tools_viewports(
+    app: &mut SilliconConsoleApp,
+    ctx: &egui::Context,
+    is_dark: bool,
+    snap: &ConsoleSharedSnapshot,
+    t: &crate::i18n::I18n,
+) {
+    let pal = StudioPalette::for_dark(is_dark);
+
+    if app.open_slot_inspector {
+        let mut keep_open = true;
+        let vp_id = egui::ViewportId::from_hash_of("sillicon_slot_topology_inspector");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t.win_slot_title)
+            .with_inner_size([920.0, 680.0])
+            .with_min_inner_size([680.0, 500.0]);
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+            let _ = apply_mac_visuals(vp_ctx, is_dark);
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                keep_open = false;
+            }
+            if class == egui::ViewportClass::Embedded {
+                egui::Window::new(t.win_slot_title)
+                    .open(&mut keep_open)
+                    .show(vp_ctx, |ui| {
+                        slot_inspector::render_contents(app, ui, &pal, snap, t);
+                    });
+            } else {
+                egui::CentralPanel::default().show(vp_ctx, |ui| {
+                    slot_inspector::render_contents(app, ui, &pal, snap, t);
+                });
+            }
+        });
+        if !keep_open {
+            app.open_slot_inspector = false;
         }
     }
-}
 
-pub fn format_track_label(track: sillicon_proto::HostTrack, lang: Language) -> &'static str {
-    let is_zh = lang == Language::ZhCn;
-    match track {
-        sillicon_proto::HostTrack::AppleSiliconNative => {
-            if is_zh { "Apple Silicon 原生" } else { "Apple Silicon Native" }
+    if app.open_telemetry_monitor {
+        let mut keep_open = true;
+        let vp_id = egui::ViewportId::from_hash_of("sillicon_quic_vram_monitor");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t.win_telemetry_title)
+            .with_inner_size([840.0, 620.0])
+            .with_min_inner_size([620.0, 440.0]);
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+            let _ = apply_mac_visuals(vp_ctx, is_dark);
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                keep_open = false;
+            }
+            if class == egui::ViewportClass::Embedded {
+                egui::Window::new(t.win_telemetry_title)
+                    .open(&mut keep_open)
+                    .show(vp_ctx, |ui| {
+                        telemetry_monitor::render_contents(app, ui, &pal, snap, t);
+                    });
+            } else {
+                egui::CentralPanel::default().show(vp_ctx, |ui| {
+                    telemetry_monitor::render_contents(app, ui, &pal, snap, t);
+                });
+            }
+        });
+        if !keep_open {
+            app.open_telemetry_monitor = false;
         }
-        sillicon_proto::HostTrack::X86HardwareVideoToolbox => {
-            if is_zh { "x86 VideoToolbox 硬编" } else { "x86 VideoToolbox" }
-        }
-        sillicon_proto::HostTrack::ParavirtSoftwareX264 => {
-            if is_zh { "虚拟显卡（限 4 窗）" } else { "Paravirt (4-Slot)" }
+    }
+
+    if app.open_host_policy {
+        let mut keep_open = true;
+        let vp_id = egui::ViewportId::from_hash_of("sillicon_host_input_policy");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(t.win_policy_title)
+            .with_inner_size([780.0, 600.0])
+            .with_min_inner_size([580.0, 440.0]);
+        ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, class| {
+            let _ = apply_mac_visuals(vp_ctx, is_dark);
+            if vp_ctx.input(|i| i.viewport().close_requested()) {
+                keep_open = false;
+            }
+            if class == egui::ViewportClass::Embedded {
+                egui::Window::new(t.win_policy_title)
+                    .open(&mut keep_open)
+                    .show(vp_ctx, |ui| {
+                        host_policy::render_contents(app, ui, &pal, snap, t);
+                    });
+            } else {
+                egui::CentralPanel::default().show(vp_ctx, |ui| {
+                    host_policy::render_contents(app, ui, &pal, snap, t);
+                });
+            }
+        });
+        if !keep_open {
+            app.open_host_policy = false;
         }
     }
 }
