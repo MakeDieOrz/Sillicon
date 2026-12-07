@@ -85,6 +85,13 @@ impl Drop for CloseEndpointOnDrop {
     }
 }
 
+/// Uses `ring` intentionally so macOS Universal, Windows MSVC, and MinGW cross-builds
+/// require zero CMake/NASM native crypto toolchains.
+#[allow(deprecated)]
+fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Ephemeral self-signed server cert + ALPN (`sillicon-bus/v1`) for local/LAN QUIC sessions.
 /// Session authentication is already mutually proven inside `SPEC-001` TCP 5900 handshake.
 pub fn build_server_endpoint(bind_addr: SocketAddr) -> Result<(quinn::Endpoint, Vec<u8>), BusError> {
@@ -93,9 +100,7 @@ pub fn build_server_endpoint(bind_addr: SocketAddr) -> Result<(quinn::Endpoint, 
     let cert_der: CertificateDer<'static> = cert.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let mut tls = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
     .with_safe_default_protocol_versions()
     .map_err(|_| BusError::TlsConfig("tls versions"))?
     .with_no_client_auth()
@@ -174,9 +179,7 @@ pub async fn connect_client_bus(
     server_addr: SocketAddr,
     pinned_cert_der: Option<Vec<u8>>,
 ) -> Result<(quinn::Endpoint, quinn::Connection), BusError> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
+    let mut tls = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
     .with_safe_default_protocol_versions()
     .map_err(|_| BusError::TlsConfig("client tls versions"))?
     .dangerous()
