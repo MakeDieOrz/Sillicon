@@ -39,6 +39,34 @@ pub enum MacSettingsTab {
     Sharing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewScreen {
+    Connect,
+    Connected,
+    Share,
+    Settings,
+}
+
+impl PreviewScreen {
+    pub fn from_arg(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "connect" => Some(Self::Connect),
+            "connected" => Some(Self::Connected),
+            "share" | "host" => Some(Self::Share),
+            "settings" | "prefs" => Some(Self::Settings),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConsoleLaunchOptions {
+    pub platform_ui: PlatformUi,
+    pub demo_mode: bool,
+    pub preview_theme: Option<StudioThemeMode>,
+    pub preview_screen: Option<PreviewScreen>,
+}
+
 /// Main `eframe::App` hosting the redesigned macOS HIG & Windows 11 Fluent 2 UI.
 pub struct SilliconConsoleApp {
     pub platform_ui: PlatformUi,
@@ -81,6 +109,8 @@ pub struct SilliconConsoleApp {
 
     // macOS `⌘,` Settings viewport & disclosure
     pub open_macos_settings: bool,
+    pub preview_settings_inline: bool,
+    pub skip_config_save: bool,
     pub macos_settings_tab: MacSettingsTab,
     pub mac_diag_expanded: bool,
 
@@ -125,21 +155,18 @@ impl std::fmt::Debug for SilliconConsoleApp {
 }
 
 impl SilliconConsoleApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        platform_ui: PlatformUi,
-        demo_mode: bool,
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: ConsoleLaunchOptions) -> Self {
         crate::fonts::install_cjk_fonts(&cc.egui_ctx);
         let cfg = PersistedConsoleConfig::load_default();
         let lang = cfg
             .language
             .map(Into::into)
             .unwrap_or_else(Language::detect_system);
-        let theme_mode = cfg
-            .theme_mode
-            .map(Into::into)
-            .unwrap_or(StudioThemeMode::FollowSystem);
+        let theme_mode = opts.preview_theme.unwrap_or_else(|| {
+            cfg.theme_mode
+                .map(Into::into)
+                .unwrap_or(StudioThemeMode::FollowSystem)
+        });
 
         let mut runtime = ConsoleRuntime::new();
         runtime.touch_tier = cfg.touch_tier;
@@ -172,29 +199,55 @@ impl SilliconConsoleApp {
             5950
         };
 
-        let show_demo = demo_mode || cfg!(feature = "dev-tools");
-        let mut profiles: Vec<HostProfile> = cfg
-            .profiles
-            .into_iter()
-            .filter(|p| !p.is_local_loopback || show_demo)
-            .collect();
-        if show_demo && !profiles.iter().any(|p| p.is_local_loopback) {
+        let show_demo = opts.demo_mode || cfg!(feature = "dev-tools");
+        let is_preview = opts.preview_screen.is_some();
+        let mut profiles: Vec<HostProfile> = if is_preview && opts.demo_mode {
+            vec![
+                HostProfile {
+                    id: "demo-mac-studio".into(),
+                    label: "Mac Studio".into(),
+                    address: "192.168.1.24".into(),
+                    port: 5950,
+                    username: "sillicon".into(),
+                    track_hint: sillicon_proto::HostTrack::AppleSiliconNative,
+                    is_local_loopback: false,
+                },
+                HostProfile {
+                    id: "demo-macbook-pro".into(),
+                    label: "MacBook Pro".into(),
+                    address: "192.168.1.48".into(),
+                    port: 5950,
+                    username: "sillicon".into(),
+                    track_hint: sillicon_proto::HostTrack::AppleSiliconNative,
+                    is_local_loopback: false,
+                },
+            ]
+        } else {
+            cfg.profiles
+                .into_iter()
+                .filter(|p| !p.is_local_loopback || show_demo)
+                .collect()
+        };
+        if show_demo && !is_preview && !profiles.iter().any(|p| p.is_local_loopback) {
             let defaults = HostProfile::default_profiles(lang);
             if let Some(loop_prof) = defaults.into_iter().find(|p| p.is_local_loopback) {
                 profiles.insert(0, loop_prof);
             }
         }
 
-        let selected_profile_idx = cfg
-            .selected_profile_id
-            .as_deref()
-            .and_then(|id| profiles.iter().position(|p| p.id == id))
-            .or_else(|| profiles.iter().position(|p| !p.is_local_loopback))
-            .unwrap_or(0);
+        let selected_profile_idx = if is_preview && opts.demo_mode {
+            0
+        } else {
+            cfg.selected_profile_id
+                .as_deref()
+                .and_then(|id| profiles.iter().position(|p| p.id == id))
+                .or_else(|| profiles.iter().position(|p| !p.is_local_loopback))
+                .unwrap_or(0)
+        };
 
         let mut app = Self {
-            platform_ui,
-            demo_mode,
+            platform_ui: opts.platform_ui,
+            demo_mode: opts.demo_mode,
             lang,
             active_tab: MainTab::ConnectMac,
             runtime,
@@ -231,6 +284,8 @@ impl SilliconConsoleApp {
             show_add_rule_modal: false,
 
             open_macos_settings: false,
+            preview_settings_inline: false,
+            skip_config_save: opts.demo_mode || opts.preview_screen.is_some() || opts.preview_theme.is_some(),
             macos_settings_tab: MacSettingsTab::General,
             mac_diag_expanded: false,
 
@@ -262,7 +317,125 @@ impl SilliconConsoleApp {
             config_dirty_since: None,
         };
         app.last_saved_config = app.to_persisted_config();
+        if let Some(screen) = opts.preview_screen {
+            app.apply_preview_screen(screen);
+        }
         app
+    }
+
+    fn apply_preview_screen(&mut self, screen: PreviewScreen) {
+        use std::net::{IpAddr, Ipv4Addr};
+        use sillicon_proto::discovery::HostDiscoveryBeacon;
+        use sillicon_proto::{HostTrack, NegotiatedMediaProfile, NegotiatedVideoCodec};
+        use sillicon_wm::RectPt;
+
+        let nearby_mba = DiscoveredHost {
+            beacon: HostDiscoveryBeacon::new(
+                "demo-mba-01",
+                "MacBook Air",
+                "arm64",
+                HostTrack::AppleSiliconNative,
+                5950,
+                5951,
+                true,
+            ),
+            source_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 56)),
+            seen_at_ms: 0,
+        };
+
+        if matches!(screen, PreviewScreen::Connected | PreviewScreen::Settings | PreviewScreen::Share)
+        {
+            self.runtime.windows = vec![
+                crate::session::ManagedRemoteWindow {
+                    window_id: 2001,
+                    bundle_id: "com.apple.dt.Xcode".into(),
+                    title: "sillicon — hub.rs".into(),
+                    bounds_pt: RectPt { x: 80.0, y: 80.0, width: 1080.0, height: 720.0 },
+                    fake_minimized: false,
+                    seamless_spawned: true,
+                    hit_rects: crate::session::default_hit_rects(),
+                },
+                crate::session::ManagedRemoteWindow {
+                    window_id: 2002,
+                    bundle_id: "com.apple.Safari".into(),
+                    title: "Apple Developer Documentation".into(),
+                    bounds_pt: RectPt { x: 120.0, y: 100.0, width: 1020.0, height: 680.0 },
+                    fake_minimized: false,
+                    seamless_spawned: true,
+                    hit_rects: crate::session::default_hit_rects(),
+                },
+                crate::session::ManagedRemoteWindow {
+                    window_id: 2003,
+                    bundle_id: "com.apple.Notes".into(),
+                    title: "发布清单".into(),
+                    bounds_pt: RectPt { x: 160.0, y: 120.0, width: 780.0, height: 560.0 },
+                    fake_minimized: false,
+                    seamless_spawned: true,
+                    hit_rects: crate::session::default_hit_rects(),
+                },
+                crate::session::ManagedRemoteWindow {
+                    window_id: 2004,
+                    bundle_id: "com.apple.Terminal".into(),
+                    title: "zsh — 120×36".into(),
+                    bounds_pt: RectPt { x: 200.0, y: 140.0, width: 740.0, height: 480.0 },
+                    fake_minimized: false,
+                    seamless_spawned: false,
+                    hit_rects: crate::session::default_hit_rects(),
+                },
+                crate::session::ManagedRemoteWindow {
+                    window_id: 2005,
+                    bundle_id: "com.apple.mail".into(),
+                    title: "收件箱".into(),
+                    bounds_pt: RectPt { x: 240.0, y: 160.0, width: 900.0, height: 600.0 },
+                    fake_minimized: false,
+                    seamless_spawned: false,
+                    hit_rects: crate::session::default_hit_rects(),
+                },
+            ];
+            let mut s = self.runtime.shared.blocking_lock();
+            s.connected = true;
+            s.connected_remote_addr = Some("192.168.1.24:5950".into());
+            s.live_quic_rtt_ms = if self.platform_ui == PlatformUi::Windows { 12.0 } else { 8.0 };
+            s.negotiated_profile = Some(NegotiatedMediaProfile {
+                video_codec: NegotiatedVideoCodec::HevcRext444_10Bit,
+                max_virtual_displays: 2,
+                paravirt_single_canvas_lock: false,
+                audio_pt: 101,
+            });
+            s.discovered_hosts = vec![nearby_mba.clone()];
+            s.host_accessibility_trusted = true;
+            s.host_screen_recording_trusted = true;
+            s.host_server_running = screen == PreviewScreen::Share;
+            s.host_connected_clients = if screen == PreviewScreen::Share { 1 } else { 0 };
+        }
+
+        match screen {
+            PreviewScreen::Connect => {}
+            PreviewScreen::Connected => {
+                self.active_tab = MainTab::ConnectMac;
+                if self.platform_ui == PlatformUi::Windows {
+                    self.win_infobar_host_id = Some(nearby_mba.beacon.host_id);
+                    self.quick_pair_code = "48291".into();
+                }
+            }
+            PreviewScreen::Share => {
+                self.host_password_input = "482-913".into();
+                #[cfg(target_os = "macos")]
+                {
+                    self.active_tab = MainTab::ShareThisMac;
+                }
+            }
+            PreviewScreen::Settings => {
+                if self.platform_ui == PlatformUi::MacOs {
+                    self.preview_settings_inline = true;
+                    self.mac_diag_expanded = true;
+                } else {
+                    self.active_tab = MainTab::Settings;
+                    self.win_keyboard_expanded = true;
+                    self.win_diag_expanded = false;
+                }
+            }
+        }
     }
 
     pub fn visible_profile_indices(&self) -> Vec<usize> {
@@ -444,6 +617,9 @@ impl SilliconConsoleApp {
 
 impl Drop for SilliconConsoleApp {
     fn drop(&mut self) {
+        if self.skip_config_save {
+            return;
+        }
         let cur = self.to_persisted_config();
         if cur != self.last_saved_config {
             let _ = cur.save_default();
@@ -535,17 +711,19 @@ impl eframe::App for SilliconConsoleApp {
         #[cfg(feature = "dev-tools")]
         render_dev_tools_viewports(self, ctx, is_dark, &snap, t);
 
-        let cur_cfg = self.to_persisted_config();
-        if cur_cfg != self.last_saved_config {
-            let since = *self.config_dirty_since.get_or_insert(now);
-            if now.duration_since(since) >= std::time::Duration::from_millis(800) {
-                if cur_cfg.save_default().is_ok() {
-                    self.last_saved_config = cur_cfg;
+        if !self.skip_config_save {
+            let cur_cfg = self.to_persisted_config();
+            if cur_cfg != self.last_saved_config {
+                let since = *self.config_dirty_since.get_or_insert(now);
+                if now.duration_since(since) >= std::time::Duration::from_millis(800) {
+                    if cur_cfg.save_default().is_ok() {
+                        self.last_saved_config = cur_cfg;
+                    }
+                    self.config_dirty_since = None;
                 }
+            } else {
                 self.config_dirty_since = None;
             }
-        } else {
-            self.config_dirty_since = None;
         }
     }
 }

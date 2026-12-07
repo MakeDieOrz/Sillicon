@@ -39,6 +39,18 @@ pub fn render_macos_main_window(
     snap: &ConsoleSharedSnapshot,
     t: &I18n,
 ) {
+    if app.preview_settings_inline {
+        let frame = egui::Frame::new()
+            .fill(tok.window_bg)
+            .inner_margin(Margin::ZERO);
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ctx, |ui| {
+                render_macos_settings_contents(app, ui, tok, snap, t);
+            });
+        return;
+    }
+
     let viewport_w = ctx.screen_rect().width();
     let collapsed = viewport_w < SIDEBAR_COLLAPSE_WIDTH;
 
@@ -345,11 +357,6 @@ fn render_mac_client_page(
                         .clicked()
                         {
                             app.runtime.audio_enabled = !app.runtime.audio_enabled;
-                        }
-                    } else if let Some(prof) = app.current_selected_profile().cloned() {
-                        if mac_primary_button(ui, tok, t.action_connect, true).clicked() {
-                            let pass = sanitize_pairing_digits(&app.password_input);
-                            app.runtime.connect_session(&prof, app.auth_mech, &pass);
                         }
                     }
                 });

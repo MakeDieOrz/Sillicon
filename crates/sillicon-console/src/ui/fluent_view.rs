@@ -367,22 +367,6 @@ fn render_fluent_mac_page(
                                     {
                                         app.runtime.audio_enabled = !app.runtime.audio_enabled;
                                     }
-                                } else if let Some(prof) = app.current_selected_profile().cloned() {
-                                    if fluent_accent_button(
-                                        ui,
-                                        tok,
-                                        None,
-                                        t.action_connect,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        app.runtime.connect_session(
-                                            &prof,
-                                            app.auth_mech,
-                                            &app.password_input,
-                                        );
-                                    }
                                 }
                             });
                         });

@@ -120,6 +120,8 @@ fn main() -> ExitCode {
     // Optional QA / preview CLI flags
     let mut platform_ui = PlatformUi::current();
     let mut demo_mode = false;
+    let mut preview_theme = None;
+    let mut preview_screen = None;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -127,6 +129,19 @@ fn main() -> ExitCode {
                 if let Some(parsed) = PlatformUi::from_arg(&args[i + 1]) {
                     platform_ui = parsed;
                 }
+                i += 2;
+            }
+            "--preview-theme" if i + 1 < args.len() => {
+                preview_theme = match args[i + 1].trim().to_ascii_lowercase().as_str() {
+                    "dark" => Some(theme::StudioThemeMode::ObsidianDark),
+                    "light" => Some(theme::StudioThemeMode::DaylightStudio),
+                    "system" | "auto" => Some(theme::StudioThemeMode::FollowSystem),
+                    _ => None,
+                };
+                i += 2;
+            }
+            "--preview-screen" if i + 1 < args.len() => {
+                preview_screen = ui::PreviewScreen::from_arg(&args[i + 1]);
                 i += 2;
             }
             "--demo" => {
@@ -140,14 +155,37 @@ fn main() -> ExitCode {
     let lang = i18n::Language::detect_system();
     let t = i18n::strings_for(lang, platform_ui);
 
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title(t.win_hub_title)
-        .with_inner_size([1020.0, 680.0])
-        .with_min_inner_size([600.0, 520.0]);
+    let is_mac_settings_preview =
+        platform_ui == PlatformUi::MacOs && preview_screen == Some(ui::PreviewScreen::Settings);
+    let initial_size = if is_mac_settings_preview {
+        [520.0, 640.0]
+    } else {
+        [1020.0, 680.0]
+    };
 
-    if cfg!(target_os = "macos") && platform_ui == PlatformUi::MacOs {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(if is_mac_settings_preview {
+            t.win_settings_title
+        } else {
+            t.win_hub_title
+        })
+        .with_inner_size(initial_size)
+        .with_min_inner_size(if is_mac_settings_preview {
+            [460.0, 500.0]
+        } else {
+            [600.0, 520.0]
+        });
+
+    if cfg!(target_os = "macos") && platform_ui == PlatformUi::MacOs && !is_mac_settings_preview {
         viewport = viewport.with_title_shown(false);
     }
+
+    let launch_opts = ui::ConsoleLaunchOptions {
+        platform_ui,
+        demo_mode,
+        preview_theme,
+        preview_screen,
+    };
 
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
@@ -158,7 +196,7 @@ fn main() -> ExitCode {
     if let Err(err) = eframe::run_native(
         t.win_hub_title,
         options,
-        Box::new(move |cc| Ok(Box::new(ui::SilliconConsoleApp::new(cc, platform_ui, demo_mode)))),
+        Box::new(move |cc| Ok(Box::new(ui::SilliconConsoleApp::new(cc, launch_opts)))),
     ) {
         eprintln!("Failed to launch Sillicon Console UI: {err}");
         return ExitCode::FAILURE;

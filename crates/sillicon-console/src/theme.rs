@@ -109,19 +109,19 @@ impl MacTokens {
     pub fn for_dark(is_dark: bool) -> Self {
         if is_dark {
             Self {
-                window_bg: Color32::from_rgb(30, 30, 31),
-                sidebar_bg: Color32::from_rgb(37, 37, 39),
-                group_fill: Color32::from_rgb(41, 41, 43),
-                group_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                separator: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                sidebar_selected: Color32::from_rgba_unmultiplied(255, 255, 255, 25),
-                sidebar_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 12),
-                control_fill: Color32::from_rgb(56, 56, 60),
-                control_hover: Color32::from_rgb(68, 68, 72),
-                control_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                input_fill: Color32::from_rgb(46, 46, 49),
-                label_primary: Color32::from_rgb(235, 235, 240),
-                label_secondary: Color32::from_rgb(152, 152, 158),
+                window_bg: Color32::from_rgb(30, 30, 32),
+                sidebar_bg: Color32::from_rgb(36, 36, 38),
+                group_fill: Color32::from_rgb(40, 40, 42),
+                group_stroke: Color32::from_rgb(48, 48, 51),
+                separator: Color32::from_rgb(46, 46, 49),
+                sidebar_selected: Color32::from_rgb(54, 54, 58),
+                sidebar_hover: Color32::from_rgb(44, 44, 47),
+                control_fill: Color32::from_rgb(52, 52, 56),
+                control_hover: Color32::from_rgb(62, 62, 66),
+                control_stroke: Color32::from_rgb(62, 62, 66),
+                input_fill: Color32::from_rgb(33, 33, 36),
+                label_primary: Color32::from_rgb(236, 236, 240),
+                label_secondary: Color32::from_rgb(150, 150, 156),
                 label_tertiary: Color32::from_rgb(104, 104, 110),
                 accent: Color32::from_rgb(10, 132, 255),
                 accent_fg: Color32::WHITE,
@@ -135,16 +135,16 @@ impl MacTokens {
         } else {
             Self {
                 window_bg: Color32::WHITE,
-                sidebar_bg: Color32::from_rgb(236, 237, 240),
-                group_fill: Color32::from_rgb(247, 247, 248),
-                group_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 15),
-                separator: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
-                sidebar_selected: Color32::from_rgba_unmultiplied(0, 0, 0, 18),
-                sidebar_hover: Color32::from_rgba_unmultiplied(0, 0, 0, 9),
+                sidebar_bg: Color32::from_rgb(241, 242, 245),
+                group_fill: Color32::from_rgb(247, 247, 249),
+                group_stroke: Color32::from_rgb(234, 234, 238),
+                separator: Color32::from_rgb(232, 232, 236),
+                sidebar_selected: Color32::from_rgb(225, 227, 233),
+                sidebar_hover: Color32::from_rgb(234, 235, 240),
                 control_fill: Color32::WHITE,
-                control_hover: Color32::from_rgb(242, 242, 246),
-                control_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 28),
-                input_fill: Color32::from_rgb(242, 242, 245),
+                control_hover: Color32::from_rgb(244, 244, 247),
+                control_stroke: Color32::from_rgb(220, 220, 226),
+                input_fill: Color32::from_rgb(242, 242, 246),
                 label_primary: Color32::from_rgb(32, 32, 35),
                 label_secondary: Color32::from_rgb(122, 122, 128),
                 label_tertiary: Color32::from_rgb(166, 166, 173),
@@ -174,6 +174,7 @@ pub struct FluentTokens {
     pub control_bg: Color32,
     pub control_hover: Color32,
     pub control_stroke: Color32,
+    pub digit_box_bg: Color32,
     pub nav_selected: Color32,
     pub nav_hover: Color32,
     pub divider: Color32,
@@ -194,19 +195,20 @@ impl FluentTokens {
     pub fn for_dark(is_dark: bool) -> Self {
         if is_dark {
             Self {
-                mica_bg: Color32::from_rgb(28, 30, 36),
-                content_layer_bg: Color32::from_rgb(38, 40, 46),
-                content_layer_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                card_bg: Color32::from_rgb(45, 47, 53),
-                card_hover: Color32::from_rgb(53, 55, 62),
-                card_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                nested_row_bg: Color32::from_rgb(40, 42, 48),
-                control_bg: Color32::from_rgb(54, 56, 62),
-                control_hover: Color32::from_rgb(63, 66, 73),
-                control_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
-                nav_selected: Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-                nav_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-                divider: Color32::from_rgba_unmultiplied(255, 255, 255, 21),
+                mica_bg: Color32::from_rgb(25, 27, 34),
+                content_layer_bg: Color32::from_rgb(35, 37, 44),
+                content_layer_stroke: Color32::from_rgb(20, 22, 28),
+                card_bg: Color32::from_rgb(44, 46, 53),
+                card_hover: Color32::from_rgb(51, 53, 61),
+                card_stroke: Color32::from_rgb(52, 54, 62),
+                nested_row_bg: Color32::from_rgb(39, 41, 48),
+                control_bg: Color32::from_rgb(52, 54, 62),
+                control_hover: Color32::from_rgb(61, 64, 73),
+                control_stroke: Color32::from_rgb(60, 62, 71),
+                digit_box_bg: Color32::from_rgb(29, 31, 37),
+                nav_selected: Color32::from_rgb(42, 44, 52),
+                nav_hover: Color32::from_rgb(34, 36, 44),
+                divider: Color32::from_rgb(45, 47, 55),
                 text_primary: Color32::WHITE,
                 text_secondary: Color32::from_rgb(200, 200, 205),
                 text_tertiary: Color32::from_rgb(138, 138, 146),
@@ -216,24 +218,25 @@ impl FluentTokens {
                 status_green: Color32::from_rgb(108, 203, 95),
                 status_amber: Color32::from_rgb(252, 225, 0),
                 status_red: Color32::from_rgb(255, 153, 164),
-                infobar_bg: Color32::from_rgb(44, 46, 52),
-                infobar_stroke: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                infobar_bg: Color32::from_rgb(41, 43, 51),
+                infobar_stroke: Color32::from_rgb(50, 52, 60),
             }
         } else {
             Self {
-                mica_bg: Color32::from_rgb(241, 243, 247),
-                content_layer_bg: Color32::from_rgb(249, 250, 252),
-                content_layer_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
+                mica_bg: Color32::from_rgb(241, 243, 248),
+                content_layer_bg: Color32::from_rgb(248, 249, 252),
+                content_layer_stroke: Color32::from_rgb(232, 234, 240),
                 card_bg: Color32::WHITE,
                 card_hover: Color32::from_rgb(246, 247, 250),
-                card_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
-                nested_row_bg: Color32::from_rgb(249, 250, 252),
-                control_bg: Color32::from_rgb(253, 253, 254),
-                control_hover: Color32::from_rgb(244, 245, 248),
-                control_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
-                nav_selected: Color32::from_rgba_unmultiplied(0, 0, 0, 10),
-                nav_hover: Color32::from_rgba_unmultiplied(0, 0, 0, 7),
-                divider: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
+                card_stroke: Color32::from_rgb(234, 236, 241),
+                nested_row_bg: Color32::from_rgb(250, 251, 253),
+                control_bg: Color32::WHITE,
+                control_hover: Color32::from_rgb(245, 246, 249),
+                control_stroke: Color32::from_rgb(222, 224, 230),
+                digit_box_bg: Color32::WHITE,
+                nav_selected: Color32::from_rgb(230, 233, 240),
+                nav_hover: Color32::from_rgb(236, 238, 244),
+                divider: Color32::from_rgb(232, 234, 240),
                 text_primary: Color32::from_rgb(26, 26, 28),
                 text_secondary: Color32::from_rgb(98, 98, 105),
                 text_tertiary: Color32::from_rgb(140, 140, 148),
@@ -243,8 +246,8 @@ impl FluentTokens {
                 status_green: Color32::from_rgb(15, 123, 15),
                 status_amber: Color32::from_rgb(157, 93, 0),
                 status_red: Color32::from_rgb(196, 43, 28),
-                infobar_bg: Color32::from_rgb(244, 246, 250),
-                infobar_stroke: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
+                infobar_bg: Color32::from_rgb(244, 246, 251),
+                infobar_stroke: Color32::from_rgb(230, 233, 240),
             }
         }
     }
@@ -263,10 +266,11 @@ pub fn apply_mac_visuals(ctx: &egui::Context, is_dark: bool) -> MacTokens {
     visuals.extreme_bg_color = tok.input_fill;
     visuals.override_text_color = Some(tok.label_primary);
     visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.window_stroke = Stroke::new(0.5_f32, tok.group_stroke);
     visuals.menu_corner_radius = CornerRadius::same(8);
 
     visuals.widgets.noninteractive.bg_fill = tok.group_fill;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(0.5_f32, tok.group_stroke);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tok.label_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
 
@@ -322,10 +326,11 @@ pub fn apply_fluent_visuals(ctx: &egui::Context, is_dark: bool) -> FluentTokens 
     visuals.extreme_bg_color = tok.control_bg;
     visuals.override_text_color = Some(tok.text_primary);
     visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0_f32, tok.card_stroke);
     visuals.menu_corner_radius = CornerRadius::same(8);
 
     visuals.widgets.noninteractive.bg_fill = tok.card_bg;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, tok.card_stroke);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::NONE;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, tok.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(4);
 
@@ -895,7 +900,7 @@ pub fn paint_app_icon_tile(painter: &egui::Painter, rect: Rect, bundle_id: &str,
     painter.rect_stroke(
         rect,
         corner,
-        Stroke::new(0.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        Stroke::NONE,
         StrokeKind::Inside,
     );
 }
@@ -1675,14 +1680,6 @@ pub fn fluent_accent_button(
         tok.text_tertiary
     };
     ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
-    if !enabled {
-        ui.painter().rect_stroke(
-            rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0_f32, tok.control_stroke),
-            StrokeKind::Inside,
-        );
-    }
 
     let content_w = galley.size().x + icon_pad;
     let start_x = rect.center().x - content_w * 0.5;
@@ -1910,11 +1907,11 @@ pub fn fluent_digit_boxes(
         let is_focused_cell = has_focus && idx == active_idx;
 
         ui.painter()
-            .rect_filled(cell, CornerRadius::same(4), tok.control_bg);
+            .rect_filled(cell, CornerRadius::same(4), tok.digit_box_bg);
         ui.painter().rect_stroke(
             cell,
             CornerRadius::same(4),
-            Stroke::new(1.0_f32, tok.control_stroke),
+            Stroke::new(1.0_f32, tok.card_stroke),
             StrokeKind::Inside,
         );
         if is_focused_cell {
