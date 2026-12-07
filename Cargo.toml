@@ -26,11 +26,12 @@ sillicon-desktop-shell = { path = "crates/sillicon-desktop-shell" }
 
 # Async, Crypto & Networking
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "process"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
-ring = "0.17"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std"] }
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 bytes = "1.10"
+socket2 = "0.6"
 
 # Multi-Window Console UI (eframe/egui + pure-Rust wgpu Metal/DX12)
 eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }

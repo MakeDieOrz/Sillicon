@@ -1,9 +1,11 @@
-//! Clean-room TCP 5900 handshake (`SPEC-001` + `SPEC-002`) with X25519 + HKDF-SHA256 + AES-128-GCM.
+//! Clean-room TCP 5900 handshake (`SPEC-001` + `SPEC-002`) with Hybrid Post-Quantum
+//! `X25519 + ML-KEM-768` (`FIPS 203`) + `HKDF-SHA384` + `AES-256-GCM`.
 
-use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
-use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+use aws_lc_rs::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
+use aws_lc_rs::hkdf::{HKDF_SHA384, KeyType, Salt};
+use aws_lc_rs::kem::{DecapsulationKey, EncapsulationKey, ML_KEM_768};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{
@@ -12,18 +14,21 @@ use crate::{
 };
 
 pub const RFB_GREETING_3_889: &[u8; 12] = b"RFB 003.889\n";
-const SERVER_KEX_MAGIC: u16 = 0x534B;
-const CLIENT_KEX_MAGIC: u16 = 0x434B;
-const HANDSHAKE_AAD: &[u8] = b"sillicon-auth-v1";
-const DISPLAY_AAD: &[u8] = b"sillicon-disp-v1";
+const SERVER_PQ_KEX_MAGIC: u16 = 0x5351; // "SQ"
+const CLIENT_PQ_KEX_MAGIC: u16 = 0x4351; // "CQ"
+const X25519_PUB_LEN: usize = 32;
+const MLKEM768_ENCAP_KEY_LEN: usize = 1184;
+const MLKEM768_CIPHERTEXT_LEN: usize = 1088;
+const HANDSHAKE_AAD: &[u8] = b"sillicon-pq-auth-v2";
+const DISPLAY_AAD: &[u8] = b"sillicon-pq-disp-v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionKeys {
     pub auth_mechanism: AuthMechanism,
-    pub handshake_aead_key: [u8; 16],
+    pub handshake_aead_key: [u8; 32],
     pub srtp_master_key: [u8; 16],
     pub srtp_master_salt: [u8; 14],
-    pub quic_session_token: [u8; 32],
+    pub quic_session_token: [u8; 64],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +56,8 @@ impl KeyType for HkdfKeyLength {
 
 fn derive_session_keys(
     mech: AuthMechanism,
-    shared_secret: &[u8],
+    mlkem_shared: &[u8],
+    x25519_shared: &[u8],
     server_nonce: &[u8; 16],
     client_nonce: &[u8; 16],
 ) -> Result<SessionKeys, ProtoError> {
@@ -59,33 +65,38 @@ fn derive_session_keys(
     salt_bytes[..16].copy_from_slice(server_nonce);
     salt_bytes[16..].copy_from_slice(client_nonce);
 
-    let salt = Salt::new(HKDF_SHA256, &salt_bytes);
-    let prk = salt.extract(shared_secret);
+    // Hybrid PQ combiner: IKM = mlkem_shared || x25519_shared (X25519MLKEM768)
+    let mut ikm = Vec::with_capacity(mlkem_shared.len() + x25519_shared.len());
+    ikm.extend_from_slice(mlkem_shared);
+    ikm.extend_from_slice(x25519_shared);
 
-    let mut handshake_aead_key = [0u8; 16];
+    let salt = Salt::new(HKDF_SHA384, &salt_bytes);
+    let prk = salt.extract(&ikm);
+
+    let mut handshake_aead_key = [0u8; 32];
     let mut srtp_master_key = [0u8; 16];
     let mut srtp_master_salt = [0u8; 14];
-    let mut quic_session_token = [0u8; 32];
+    let mut quic_session_token = [0u8; 64];
 
-    prk.expand(&[b"sillicon-hs-aead-v1"], HkdfKeyLength(16))
+    prk.expand(&[b"sillicon-pq-hs-aead-v2"], HkdfKeyLength(32))
         .map_err(|_| ProtoError::Crypto("hkdf expand hs key"))?
         .fill(&mut handshake_aead_key)
         .map_err(|_| ProtoError::Crypto("hkdf fill hs key"))?;
 
-    prk.expand(&[b"sillicon-srtp-key-v1"], HkdfKeyLength(16))
+    prk.expand(&[b"sillicon-pq-srtp-key-v2"], HkdfKeyLength(16))
         .map_err(|_| ProtoError::Crypto("hkdf expand srtp key"))?
         .fill(&mut srtp_master_key)
         .map_err(|_| ProtoError::Crypto("hkdf fill srtp key"))?;
 
-    prk.expand(&[b"sillicon-srtp-salt-v1"], HkdfKeyLength(14))
+    prk.expand(&[b"sillicon-pq-srtp-salt-v2"], HkdfKeyLength(14))
         .map_err(|_| ProtoError::Crypto("hkdf expand srtp salt"))?
         .fill(&mut srtp_master_salt)
         .map_err(|_| ProtoError::Crypto("hkdf fill srtp salt"))?;
 
-    prk.expand(&[b"sillicon-quic-token-v1"], HkdfKeyLength(32))
-        .map_err(|_| ProtoError::Crypto("hkdf expand quic token"))?
+    prk.expand(&[b"sillicon-pq-session-token-v2"], HkdfKeyLength(64))
+        .map_err(|_| ProtoError::Crypto("hkdf expand session token"))?
         .fill(&mut quic_session_token)
-        .map_err(|_| ProtoError::Crypto("hkdf fill quic token"))?;
+        .map_err(|_| ProtoError::Crypto("hkdf fill session token"))?;
 
     Ok(SessionKeys {
         auth_mechanism: mech,
@@ -105,14 +116,14 @@ fn make_seq_nonce(direction_byte: u8, seq: u64) -> [u8; 12] {
 
 async fn write_sealed_frame<W: AsyncWrite + Unpin>(
     io: &mut W,
-    key: &[u8; 16],
+    key: &[u8; 32],
     direction_byte: u8,
     seq: u64,
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<(), ProtoError> {
-    let unbound = UnboundKey::new(&AES_128_GCM, key)
-        .map_err(|_| ProtoError::Crypto("invalid aes-128-gcm key"))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| ProtoError::Crypto("invalid aes-256-gcm key"))?;
     let aead = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(make_seq_nonce(direction_byte, seq));
 
@@ -128,7 +139,7 @@ async fn write_sealed_frame<W: AsyncWrite + Unpin>(
 
 async fn read_sealed_frame<R: AsyncRead + Unpin>(
     io: &mut R,
-    key: &[u8; 16],
+    key: &[u8; 32],
     direction_byte: u8,
     seq: u64,
     aad: &[u8],
@@ -142,8 +153,8 @@ async fn read_sealed_frame<R: AsyncRead + Unpin>(
     let mut buf = vec![0u8; len];
     io.read_exact(&mut buf).await?;
 
-    let unbound = UnboundKey::new(&AES_128_GCM, key)
-        .map_err(|_| ProtoError::Crypto("invalid aes-128-gcm key"))?;
+    let unbound = UnboundKey::new(&AES_256_GCM, key)
+        .map_err(|_| ProtoError::Crypto("invalid aes-256-gcm key"))?;
     let aead = LessSafeKey::new(unbound);
     let nonce = Nonce::assume_unique_for_key(make_seq_nonce(direction_byte, seq));
 
@@ -190,22 +201,39 @@ where
     stream.write_u8(chosen as u8).await?;
     let phase = HandshakePhase::ExchangingAuthMaterial(chosen);
 
-    // Server Key Exchange: [magic:2][mech:1][pub_len:2][server_pub:32][server_nonce:16]
-    let mut srv_kex = [0u8; 53];
-    stream.read_exact(&mut srv_kex).await?;
-    if u16::from_be_bytes([srv_kex[0], srv_kex[1]]) != SERVER_KEX_MAGIC {
+    // Server PQ Key Exchange:
+    // [magic:2][mech:1][x25519_len:2][x25519_pub:32][mlkem_ek_len:2][mlkem_ek:1184][server_nonce:16]
+    let mut srv_hdr = [0u8; 5 + X25519_PUB_LEN + 2 + MLKEM768_ENCAP_KEY_LEN + 16];
+    stream.read_exact(&mut srv_hdr).await?;
+    if u16::from_be_bytes([srv_hdr[0], srv_hdr[1]]) != SERVER_PQ_KEX_MAGIC {
         return Err(ProtoError::InvalidStateTransition {
             from: phase,
-            event: "invalid server kex magic",
+            event: "invalid server pq kex magic",
         });
     }
-    let pub_len = u16::from_be_bytes([srv_kex[3], srv_kex[4]]);
-    if pub_len != 32 {
+    let x_pub_len = u16::from_be_bytes([srv_hdr[3], srv_hdr[4]]) as usize;
+    if x_pub_len != X25519_PUB_LEN {
         return Err(ProtoError::Crypto("unexpected x25519 pubkey length"));
     }
-    let server_pub = &srv_kex[5..37];
+    let server_x_pub = &srv_hdr[5..37];
+    let ek_len = u16::from_be_bytes([srv_hdr[37], srv_hdr[38]]) as usize;
+    if ek_len != MLKEM768_ENCAP_KEY_LEN {
+        return Err(ProtoError::Crypto("unexpected ml-kem-768 encap key length"));
+    }
+    let ek_start = 39;
+    let ek_end = ek_start + MLKEM768_ENCAP_KEY_LEN;
+    let server_mlkem_ek = &srv_hdr[ek_start..ek_end];
     let mut server_nonce = [0u8; 16];
-    server_nonce.copy_from_slice(&srv_kex[37..53]);
+    server_nonce.copy_from_slice(&srv_hdr[ek_end..ek_end + 16]);
+
+    let encaps_key = EncapsulationKey::new(&ML_KEM_768, server_mlkem_ek)
+        .map_err(|_| ProtoError::Crypto("invalid server ml-kem-768 encap key"))?;
+    let (mlkem_ct, mlkem_ss) = encaps_key
+        .encapsulate()
+        .map_err(|_| ProtoError::Crypto("ml-kem-768 encapsulate failed"))?;
+    if mlkem_ct.as_ref().len() != MLKEM768_CIPHERTEXT_LEN {
+        return Err(ProtoError::Crypto("unexpected ml-kem-768 ciphertext length"));
+    }
 
     let rng = SystemRandom::new();
     let client_priv = EphemeralPrivateKey::generate(&X25519, &rng)
@@ -219,20 +247,28 @@ where
 
     let keys = agree_ephemeral(
         client_priv,
-        &UnparsedPublicKey::new(&X25519, server_pub),
-        |shared| derive_session_keys(chosen, shared, &server_nonce, &client_nonce),
-    )
-    .map_err(|_| ProtoError::Crypto("x25519 agree failed"))??;
+        UnparsedPublicKey::new(&X25519, server_x_pub),
+        ProtoError::Crypto("x25519 agree failed"),
+        |x_shared| {
+            derive_session_keys(
+                chosen,
+                mlkem_ss.as_ref(),
+                x_shared,
+                &server_nonce,
+                &client_nonce,
+            )
+        },
+    )?;
 
-    // Encrypt credentials with client_nonce[0..12]
+    // Encrypt credentials with AES-256-GCM and client_nonce[0..12]
     let mut cred_pt = Vec::with_capacity(creds.username.len() + 1 + creds.password.len());
     cred_pt.extend_from_slice(creds.username.as_bytes());
     cred_pt.push(0);
     cred_pt.extend_from_slice(creds.password.as_bytes());
 
     let aead = LessSafeKey::new(
-        UnboundKey::new(&AES_128_GCM, &keys.handshake_aead_key)
-            .map_err(|_| ProtoError::Crypto("aes key"))?,
+        UnboundKey::new(&AES_256_GCM, &keys.handshake_aead_key)
+            .map_err(|_| ProtoError::Crypto("aes-256-gcm key"))?,
     );
     let mut cred_nonce = [0u8; 12];
     cred_nonce.copy_from_slice(&client_nonce[..12]);
@@ -243,10 +279,13 @@ where
     )
     .map_err(|_| ProtoError::Crypto("seal creds"))?;
 
-    let mut cli_kex = Vec::with_capacity(54 + cred_pt.len());
-    cli_kex.extend_from_slice(&CLIENT_KEX_MAGIC.to_be_bytes());
-    cli_kex.extend_from_slice(&32u16.to_be_bytes());
+    let mut cli_kex =
+        Vec::with_capacity(4 + X25519_PUB_LEN + 2 + MLKEM768_CIPHERTEXT_LEN + 18 + cred_pt.len());
+    cli_kex.extend_from_slice(&CLIENT_PQ_KEX_MAGIC.to_be_bytes());
+    cli_kex.extend_from_slice(&(X25519_PUB_LEN as u16).to_be_bytes());
     cli_kex.extend_from_slice(client_pub.as_ref());
+    cli_kex.extend_from_slice(&(MLKEM768_CIPHERTEXT_LEN as u16).to_be_bytes());
+    cli_kex.extend_from_slice(mlkem_ct.as_ref());
     cli_kex.extend_from_slice(&client_nonce);
     let ct_len = u16::try_from(cred_pt.len()).map_err(|_| ProtoError::Crypto("creds too large"))?;
     cli_kex.extend_from_slice(&ct_len.to_be_bytes());
@@ -327,56 +366,90 @@ where
     };
 
     let rng = SystemRandom::new();
-    let server_priv = EphemeralPrivateKey::generate(&X25519, &rng)
+    let server_x_priv = EphemeralPrivateKey::generate(&X25519, &rng)
         .map_err(|_| ProtoError::Crypto("server x25519 keygen"))?;
-    let server_pub = server_priv
+    let server_x_pub = server_x_priv
         .compute_public_key()
         .map_err(|_| ProtoError::Crypto("server x25519 pubkey"))?;
+
+    let mlkem_dk = DecapsulationKey::generate(&ML_KEM_768)
+        .map_err(|_| ProtoError::Crypto("server ml-kem-768 keygen"))?;
+    let mlkem_ek = mlkem_dk
+        .encapsulation_key()
+        .map_err(|_| ProtoError::Crypto("server ml-kem-768 encap key"))?;
+    let mlkem_ek_bytes = mlkem_ek
+        .key_bytes()
+        .map_err(|_| ProtoError::Crypto("server ml-kem-768 key bytes"))?;
+    if mlkem_ek_bytes.as_ref().len() != MLKEM768_ENCAP_KEY_LEN {
+        return Err(ProtoError::Crypto("unexpected server ml-kem-768 encap key len"));
+    }
+
     let mut server_nonce = [0u8; 16];
     rng.fill(&mut server_nonce)
         .map_err(|_| ProtoError::Crypto("server nonce"))?;
 
-    let mut srv_kex = Vec::with_capacity(53);
-    srv_kex.extend_from_slice(&SERVER_KEX_MAGIC.to_be_bytes());
+    let mut srv_kex = Vec::with_capacity(5 + X25519_PUB_LEN + 2 + MLKEM768_ENCAP_KEY_LEN + 16);
+    srv_kex.extend_from_slice(&SERVER_PQ_KEX_MAGIC.to_be_bytes());
     srv_kex.push(mech as u8);
-    srv_kex.extend_from_slice(&32u16.to_be_bytes());
-    srv_kex.extend_from_slice(server_pub.as_ref());
+    srv_kex.extend_from_slice(&(X25519_PUB_LEN as u16).to_be_bytes());
+    srv_kex.extend_from_slice(server_x_pub.as_ref());
+    srv_kex.extend_from_slice(&(MLKEM768_ENCAP_KEY_LEN as u16).to_be_bytes());
+    srv_kex.extend_from_slice(mlkem_ek_bytes.as_ref());
     srv_kex.extend_from_slice(&server_nonce);
     stream.write_all(&srv_kex).await?;
     stream.flush().await?;
 
-    let mut cli_hdr = [0u8; 54];
+    let mut cli_hdr = [0u8; 4 + X25519_PUB_LEN + 2 + MLKEM768_CIPHERTEXT_LEN + 18];
     stream.read_exact(&mut cli_hdr).await?;
-    if u16::from_be_bytes([cli_hdr[0], cli_hdr[1]]) != CLIENT_KEX_MAGIC {
+    if u16::from_be_bytes([cli_hdr[0], cli_hdr[1]]) != CLIENT_PQ_KEX_MAGIC {
         return Err(ProtoError::InvalidStateTransition {
             from: HandshakePhase::ExchangingAuthMaterial(mech),
-            event: "invalid client kex magic",
+            event: "invalid client pq kex magic",
         });
     }
-    let client_pub_len = u16::from_be_bytes([cli_hdr[2], cli_hdr[3]]);
-    if client_pub_len != 32 {
+    let client_x_len = u16::from_be_bytes([cli_hdr[2], cli_hdr[3]]) as usize;
+    if client_x_len != X25519_PUB_LEN {
         return Err(ProtoError::Crypto("invalid client x25519 length"));
     }
-    let client_pub = &cli_hdr[4..36];
+    let client_x_pub = &cli_hdr[4..36];
+    let mlkem_ct_len = u16::from_be_bytes([cli_hdr[36], cli_hdr[37]]) as usize;
+    if mlkem_ct_len != MLKEM768_CIPHERTEXT_LEN {
+        return Err(ProtoError::Crypto("invalid client ml-kem-768 ciphertext length"));
+    }
+    let ct_start = 38;
+    let ct_end = ct_start + MLKEM768_CIPHERTEXT_LEN;
+    let client_mlkem_ct = &cli_hdr[ct_start..ct_end];
     let mut client_nonce = [0u8; 16];
-    client_nonce.copy_from_slice(&cli_hdr[36..52]);
-    let ct_len = u16::from_be_bytes([cli_hdr[52], cli_hdr[53]]) as usize;
-    if !(16..=4096).contains(&ct_len) {
+    client_nonce.copy_from_slice(&cli_hdr[ct_end..ct_end + 16]);
+    let cred_ct_len = u16::from_be_bytes([cli_hdr[ct_end + 16], cli_hdr[ct_end + 17]]) as usize;
+    if !(16..=4096).contains(&cred_ct_len) {
         return Err(ProtoError::Crypto("invalid cred ciphertext length"));
     }
-    let mut ct = vec![0u8; ct_len];
+    let mut ct = vec![0u8; cred_ct_len];
     stream.read_exact(&mut ct).await?;
 
+    let mlkem_ss = mlkem_dk
+        .decapsulate(client_mlkem_ct.into())
+        .map_err(|_| ProtoError::Crypto("server ml-kem-768 decapsulate failed"))?;
+
     let keys = agree_ephemeral(
-        server_priv,
-        &UnparsedPublicKey::new(&X25519, client_pub),
-        |shared| derive_session_keys(mech, shared, &server_nonce, &client_nonce),
-    )
-    .map_err(|_| ProtoError::Crypto("server x25519 agree"))??;
+        server_x_priv,
+        UnparsedPublicKey::new(&X25519, client_x_pub),
+        ProtoError::Crypto("server x25519 agree"),
+        |x_shared| {
+            derive_session_keys(
+                mech,
+                mlkem_ss.as_ref(),
+                x_shared,
+                &server_nonce,
+                &client_nonce,
+            )
+        },
+    )?;
 
     let aead = LessSafeKey::new(
-        UnboundKey::new(&AES_128_GCM, &keys.handshake_aead_key)
-            .map_err(|_| ProtoError::Crypto("server aes key"))?,
+        UnboundKey::new(&AES_256_GCM, &keys.handshake_aead_key)
+            .map_err(|_| ProtoError::Crypto("server aes-256-gcm key"))?,
     );
     let mut cred_nonce = [0u8; 12];
     cred_nonce.copy_from_slice(&client_nonce[..12]);

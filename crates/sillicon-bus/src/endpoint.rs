@@ -1,11 +1,12 @@
 //! `quinn` QUIC TLS 1.3 server & client endpoints + priority-tracked control session.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -85,43 +86,132 @@ impl Drop for CloseEndpointOnDrop {
     }
 }
 
-/// Uses `ring` intentionally so macOS Universal, Windows MSVC, and MinGW cross-builds
-/// require zero CMake/NASM native crypto toolchains.
-#[allow(deprecated)]
-fn ring_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+/// Closes all dual-stack `quinn::Endpoint`s when dropped.
+#[derive(Debug)]
+pub struct CloseEndpointsOnDrop(pub Vec<quinn::Endpoint>);
+
+impl Drop for CloseEndpointsOnDrop {
+    fn drop(&mut self) {
+        for ep in &self.0 {
+            ep.close(0u32.into(), b"host stopped");
+        }
+    }
 }
 
-/// Ephemeral self-signed server cert + ALPN (`sillicon-bus/v1`) for local/LAN QUIC sessions.
-/// Session authentication is already mutually proven inside `SPEC-001` TCP 5900 handshake.
-pub fn build_server_endpoint(bind_addr: SocketAddr) -> Result<(quinn::Endpoint, Vec<u8>), BusError> {
+/// Conservative QUIC transport tuning safe across Tailscale (1280 MTU), Surge Snell, and TUN drivers.
+fn build_tunnel_safe_transport_config() -> quinn::TransportConfig {
+    let mut transport = quinn::TransportConfig::default();
+    transport.datagram_receive_buffer_size(Some(256 * 1024));
+    // Avoid DF PMTUD blackholes and UDP GSO drops over Surge VIF / WireGuard / Tailscale tunnels.
+    transport.initial_mtu(1200);
+    transport.min_mtu(1200);
+    transport.mtu_discovery_config(None);
+    transport.enable_segmentation_offload(false);
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(4)));
+    if let Ok(idle) = std::time::Duration::from_secs(20).try_into() {
+        transport.max_idle_timeout(Some(idle));
+    }
+    transport
+}
+
+fn bind_udp_socket(bind_addr: SocketAddr) -> std::io::Result<std::net::UdpSocket> {
+    match bind_addr {
+        SocketAddr::V4(_) => {
+            let sock = std::net::UdpSocket::bind(bind_addr)?;
+            sock.set_nonblocking(true)?;
+            Ok(sock)
+        }
+        SocketAddr::V6(_) => {
+            let sock = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+            sock.set_only_v6(true)?;
+            sock.set_nonblocking(true)?;
+            sock.bind(&bind_addr.into())?;
+            Ok(std::net::UdpSocket::from(sock))
+        }
+    }
+}
+
+/// Uses `aws-lc-rs` with hybrid post-quantum `X25519MLKEM768` prioritized first and
+/// `TLS_AES_256_GCM_SHA384` preferred for 256-bit post-quantum symmetric security.
+fn pq_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+    ];
+    provider.cipher_suites = vec![
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    ];
+    Arc::new(provider)
+}
+
+fn build_server_config() -> Result<(quinn::ServerConfig, Vec<u8>), BusError> {
     let cert = rcgen::generate_simple_self_signed(vec!["sillicon.local".into(), "localhost".into()])
         .map_err(|_| BusError::TlsConfig("rcgen cert generation failed"))?;
     let cert_der: CertificateDer<'static> = cert.cert.der().clone();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()));
 
-    let mut tls = rustls::ServerConfig::builder_with_provider(ring_crypto_provider())
-    .with_safe_default_protocol_versions()
-    .map_err(|_| BusError::TlsConfig("tls versions"))?
-    .with_no_client_auth()
-    .with_single_cert(vec![cert_der.clone()], key_der)
-    .map_err(|_| BusError::TlsConfig("single cert"))?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(pq_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| BusError::TlsConfig("tls versions"))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der.clone()], key_der)
+        .map_err(|_| BusError::TlsConfig("single cert"))?;
     tls.alpn_protocols = vec![SILLICON_BUS_ALPN.to_vec()];
 
-    let mut transport = quinn::TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(256 * 1024));
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
-    if let Ok(idle) = std::time::Duration::from_secs(6).try_into() {
-        transport.max_idle_timeout(Some(idle));
-    }
     let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|_| BusError::TlsConfig("quic server config"))?,
     ));
-    server_cfg.transport_config(Arc::new(transport));
+    server_cfg.transport_config(Arc::new(build_tunnel_safe_transport_config()));
+    Ok((server_cfg, cert_der.as_ref().to_vec()))
+}
 
-    let endpoint = quinn::Endpoint::server(server_cfg, bind_addr)?;
-    Ok((endpoint, cert_der.as_ref().to_vec()))
+/// Ephemeral self-signed server cert + ALPN (`sillicon-bus/v1`) for local/LAN/VPN QUIC sessions.
+/// Session authentication is already mutually proven inside `SPEC-001` TCP 5900 handshake.
+pub fn build_server_endpoint(bind_addr: SocketAddr) -> Result<(quinn::Endpoint, Vec<u8>), BusError> {
+    let (server_cfg, cert_der) = build_server_config()?;
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| BusError::TlsConfig("no async runtime"))?;
+    let sock = bind_udp_socket(bind_addr)?;
+    let endpoint =
+        quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(server_cfg), sock, runtime)?;
+    Ok((endpoint, cert_der))
+}
+
+/// Binds an IPv4 QUIC server endpoint on `port` plus a best-effort IPv6-only endpoint on the same port.
+pub fn build_dual_stack_server_endpoints(
+    port: u16,
+) -> Result<(Vec<quinn::Endpoint>, Vec<u8>), BusError> {
+    let (server_cfg, cert_der) = build_server_config()?;
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| BusError::TlsConfig("no async runtime"))?;
+
+    let v4_sock = bind_udp_socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port))?;
+    let v4_ep = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg.clone()),
+        v4_sock,
+        runtime.clone(),
+    )?;
+    let actual_port = v4_ep.local_addr().map(|a| a.port()).unwrap_or(port);
+    let mut endpoints = vec![v4_ep];
+
+    if let Ok(v6_sock) = bind_udp_socket(SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        actual_port,
+    )) && let Ok(v6_ep) = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_cfg),
+        v6_sock,
+        runtime,
+    ) {
+        endpoints.push(v6_ep);
+    }
+
+    Ok((endpoints, cert_der))
 }
 
 #[derive(Debug)]
@@ -169,8 +259,10 @@ impl rustls::client::danger::ServerCertVerifier for PinnedOrEphemeralCertVerifie
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         vec![
             rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
             rustls::SignatureScheme::ED25519,
             rustls::SignatureScheme::RSA_PSS_SHA256,
+            rustls::SignatureScheme::RSA_PSS_SHA384,
         ]
     }
 }
@@ -179,29 +271,38 @@ pub async fn connect_client_bus(
     server_addr: SocketAddr,
     pinned_cert_der: Option<Vec<u8>>,
 ) -> Result<(quinn::Endpoint, quinn::Connection), BusError> {
-    let mut tls = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-    .with_safe_default_protocol_versions()
-    .map_err(|_| BusError::TlsConfig("client tls versions"))?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(PinnedOrEphemeralCertVerifier {
-        expected_cert_der: pinned_cert_der,
-    }))
-    .with_no_client_auth();
+    let server_addr = if let IpAddr::V6(v6) = server_addr.ip()
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        SocketAddr::new(IpAddr::V4(v4), server_addr.port())
+    } else {
+        server_addr
+    };
+
+    let mut tls = rustls::ClientConfig::builder_with_provider(pq_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| BusError::TlsConfig("client tls versions"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PinnedOrEphemeralCertVerifier {
+            expected_cert_der: pinned_cert_der,
+        }))
+        .with_no_client_auth();
     tls.alpn_protocols = vec![SILLICON_BUS_ALPN.to_vec()];
 
-    let mut transport = quinn::TransportConfig::default();
-    transport.datagram_receive_buffer_size(Some(256 * 1024));
-    transport.keep_alive_interval(Some(std::time::Duration::from_secs(2)));
-    if let Ok(idle) = std::time::Duration::from_secs(6).try_into() {
-        transport.max_idle_timeout(Some(idle));
-    }
     let mut client_cfg = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(tls)
             .map_err(|_| BusError::TlsConfig("quic client config"))?,
     ));
-    client_cfg.transport_config(Arc::new(transport));
+    client_cfg.transport_config(Arc::new(build_tunnel_safe_transport_config()));
 
-    let mut endpoint = quinn::Endpoint::client("0.0.0.0:0".parse().expect("valid bind addr"))?;
+    let bind_addr = match server_addr {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let runtime =
+        quinn::default_runtime().ok_or_else(|| BusError::TlsConfig("no async runtime"))?;
+    let sock = bind_udp_socket(bind_addr)?;
+    let mut endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, sock, runtime)?;
     endpoint.set_default_client_config(client_cfg);
 
     let conn = endpoint

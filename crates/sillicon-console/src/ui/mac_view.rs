@@ -1327,6 +1327,16 @@ fn render_mac_settings_general(
         mac_form_row(ui, tok, t.settings_play_audio, None, |ui| {
             mac_switch(ui, tok, &mut app.runtime.audio_enabled, true);
         });
+        mac_hairline(ui, tok, 14.0);
+        mac_form_row(
+            ui,
+            tok,
+            t.settings_tcp_fallback,
+            Some(t.settings_tcp_fallback_sub),
+            |ui| {
+                mac_switch(ui, tok, &mut app.runtime.allow_tcp_fallback, true);
+            },
+        );
     });
 
     ui.add_space(16.0);

@@ -426,6 +426,8 @@ mod tests {
         let srv_out = srv_task.await.unwrap().unwrap();
 
         assert_eq!(cli_out.keys, srv_out.keys);
+        assert_ne!(cli_out.keys.handshake_aead_key, [0u8; 32]);
+        assert_ne!(cli_out.keys.quic_session_token, [0u8; 64]);
         assert_eq!(
             cli_out.media_profile.video_codec,
             NegotiatedVideoCodec::HevcRext444_10Bit

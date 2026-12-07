@@ -857,6 +857,25 @@ fn render_fluent_settings_page(
                                 );
                             },
                         );
+                        ui.add_space(4.0);
+
+                        fluent_setting_row_card(
+                            ui,
+                            tok,
+                            UiIcon::Broadcast,
+                            t.settings_tcp_fallback,
+                            Some(t.settings_tcp_fallback_sub),
+                            |ui| {
+                                fluent_toggle_switch(
+                                    ui,
+                                    tok,
+                                    &mut app.runtime.allow_tcp_fallback,
+                                    t.toggle_on,
+                                    t.toggle_off,
+                                    true,
+                                );
+                            },
+                        );
 
                         ui.add_space(18.0);
 

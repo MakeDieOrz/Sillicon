@@ -149,6 +149,8 @@ pub struct PersistedConsoleConfig {
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
     #[serde(default)]
+    pub allow_tcp_fallback: bool,
+    #[serde(default)]
     pub headless_virtual_display: bool,
     #[serde(default)]
     pub launch_at_login: bool,
@@ -180,6 +182,7 @@ impl Default for PersistedConsoleConfig {
             drag_enter_prestage: true,
             virtual_smb_drive: true,
             audio_enabled: true,
+            allow_tcp_fallback: false,
             headless_virtual_display: false,
             launch_at_login: false,
             show_in_menu_bar: true,
@@ -292,6 +295,7 @@ mod tests {
             drag_enter_prestage: true,
             virtual_smb_drive: false,
             audio_enabled: false,
+            allow_tcp_fallback: true,
             headless_virtual_display: true,
             launch_at_login: true,
             show_in_menu_bar: false,
@@ -318,6 +322,7 @@ mod tests {
         assert!(parsed.drag_enter_prestage);
         assert!(parsed.virtual_smb_drive);
         assert!(parsed.audio_enabled);
+        assert!(!parsed.allow_tcp_fallback);
         assert!(!parsed.headless_virtual_display);
         assert_eq!(parsed.theme_mode, Some(PersistedThemeMode::FollowSystem));
         assert!(parsed.show_in_menu_bar);
@@ -338,6 +343,7 @@ mod tests {
         assert_eq!(parsed.theme_mode, Some(PersistedThemeMode::ObsidianDark));
         assert_eq!(parsed.host_port, 5955);
         assert!(!parsed.audio_enabled);
+        assert!(!parsed.allow_tcp_fallback);
         assert_eq!(parsed.quality_mode, PersistedQualityMode::Auto);
         assert!(parsed.remap_ctrl_to_cmd_enabled);
         assert!(parsed.default_other_apps_remap);

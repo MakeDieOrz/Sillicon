@@ -4,6 +4,7 @@
 //! isolated across four strict priority tiers (`P0` ~ `P3`) to eliminate head-of-line blocking.
 
 pub mod endpoint;
+pub mod tcp_transport;
 
 use std::sync::Arc;
 
@@ -13,6 +14,9 @@ use sillicon_wm::{FoldablePosture, MacWindowId, RectPt, SlotAssignment, Viewport
 use thiserror::Error;
 
 use crate::endpoint::BusTelemetryCounters;
+pub use crate::tcp_transport::{
+    TCP_UPGRADE_ACK_MAGIC, TCP_UPGRADE_REQ_MAGIC, TcpControlBus, TcpDispatchGuard, TcpRole,
+};
 
 pub const SILLICON_BUS_ALPN: &[u8] = b"sillicon-bus/v1";
 pub const WIRE_MAGIC: u8 = 0x53; // 'S'
@@ -890,6 +894,70 @@ impl QuinnControlBus {
     }
 }
 
+/// Transport-agnostic active session bus (primary `quinn` QUIC or optional AEAD TCP fallback).
+#[derive(Debug, Clone)]
+pub enum SessionBus {
+    Quic(QuinnControlBus),
+    Tcp(TcpControlBus),
+}
+
+impl SessionBus {
+    pub fn is_tcp_fallback(&self) -> bool {
+        matches!(self, Self::Tcp(_))
+    }
+
+    pub fn telemetry(&self) -> &Arc<BusTelemetryCounters> {
+        match self {
+            Self::Quic(q) => q.telemetry(),
+            Self::Tcp(t) => t.telemetry(),
+        }
+    }
+
+    pub fn rtt_ms(&self) -> f32 {
+        match self {
+            Self::Quic(q) => q.connection().rtt().as_secs_f32() * 1000.0,
+            Self::Tcp(t) => t.rtt_ms(),
+        }
+    }
+
+    pub async fn send(&self, msg: &ControlMessage) -> Result<(), BusError> {
+        match self {
+            Self::Quic(q) => q.send(msg).await,
+            Self::Tcp(t) => t.send(msg).await,
+        }
+    }
+
+    pub async fn send_video_frame(&self, frame: &RawVideoFrame) -> Result<(), BusError> {
+        match self {
+            Self::Quic(q) => q.send_video_frame(frame).await,
+            Self::Tcp(t) => t.send_video_frame(frame).await,
+        }
+    }
+
+    pub async fn send_audio_frame(&self, frame: &RawAudioFrame) -> Result<(), BusError> {
+        match self {
+            Self::Quic(q) => q.send_audio_frame(frame).await,
+            Self::Tcp(t) => t.send_audio_frame(frame).await,
+        }
+    }
+
+    pub async fn send_keepalive_ping(&self) -> Result<(), BusError> {
+        match self {
+            Self::Quic(_) => Ok(()),
+            Self::Tcp(t) => t.send_keepalive_ping().await,
+        }
+    }
+
+    pub async fn closed(&self) {
+        match self {
+            Self::Quic(q) => {
+                let _ = q.connection().closed().await;
+            }
+            Self::Tcp(_) => std::future::pending().await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1390,5 +1458,187 @@ mod tests {
             received.remove(pos);
         }
         assert!(received.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dual_stack_server_and_ipv6_loopback_quic_roundtrip() {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+        let (eps, cert_der) = crate::endpoint::build_dual_stack_server_endpoints(0).unwrap();
+        assert!(!eps.is_empty());
+        let port = eps[0].local_addr().unwrap().port();
+        let has_v6 = eps.iter().any(|ep| ep.local_addr().is_ok_and(|a| a.is_ipv6()));
+
+        let handles: Vec<_> = eps
+            .into_iter()
+            .map(|ep| {
+                tokio::spawn(async move {
+                    if let Some(incoming) = ep.accept().await
+                        && let Ok(conn) = incoming.await
+                    {
+                        let tel = Arc::new(BusTelemetryCounters::default());
+                        let mut rx = crate::endpoint::spawn_incoming_dispatch(conn, tel);
+                        return rx.recv().await;
+                    }
+                    None
+                })
+            })
+            .collect();
+
+        let mut keep_alive = Vec::new();
+        let v4_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+        let (c4_ep, c4_conn) = connect_client_bus(v4_addr, Some(cert_der.clone()))
+            .await
+            .unwrap();
+        let bus4 = QuinnControlBus::new(c4_conn);
+        let probe4 = ControlMessage::P1(P1WindowMessage::AudioStreamControl {
+            enabled: true,
+            prefer_aac_eld: false,
+        });
+        bus4.send(&probe4).await.unwrap();
+        keep_alive.push((c4_ep, bus4));
+
+        if has_v6 {
+            let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
+            let (c6_ep, c6_conn) = connect_client_bus(v6_addr, Some(cert_der)).await.unwrap();
+            let bus6 = QuinnControlBus::new(c6_conn);
+            bus6.send(&probe4).await.unwrap();
+            keep_alive.push((c6_ep, bus6));
+        }
+
+        for h in handles {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(5), h)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(got, Some(probe4.clone()));
+        }
+        drop(keep_alive);
+    }
+
+    #[tokio::test]
+    async fn tcp_encrypted_bus_upgrade_and_multiplexed_roundtrip() {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let token: [u8; 64] = [0x42; 64];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let (mut srv_sock, _) = listener.accept().await.unwrap();
+            assert!(
+                crate::tcp_transport::server_wait_tcp_upgrade(
+                    &mut srv_sock,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+            );
+            let tel = Arc::new(BusTelemetryCounters::default());
+            let (srv_bus, mut ctrl_rx, _guard) =
+                crate::tcp_transport::spawn_tcp_bus(srv_sock, TcpRole::Server, &token, tel);
+            let got_msg = ctrl_rx.recv().await.unwrap();
+            srv_bus
+                .send_video_frame(&RawVideoFrame {
+                    window_id: 77,
+                    pts_us: 1000,
+                    is_keyframe: true,
+                    is_hevc: true,
+                    is_444: true,
+                    width_px: 1920,
+                    height_px: 1080,
+                    annexb: Bytes::from_static(&[0, 0, 0, 1, 0x26, 0x01]),
+                })
+                .await
+                .unwrap();
+            srv_bus
+                .send_audio_frame(&RawAudioFrame {
+                    pts_us: 2000,
+                    codec: AudioCodecKind::AacEldSbr,
+                    channels: 2,
+                    sample_rate_hz: 48_000,
+                    magic_cookie: Bytes::from_static(&[0x11, 0x90]),
+                    payload: Bytes::from_static(&[0xDE, 0xAD, 0xBE, 0xEF]),
+                })
+                .await
+                .unwrap();
+            (got_msg, srv_bus)
+        });
+
+        let mut cli_sock = TcpStream::connect(addr).await.unwrap();
+        crate::tcp_transport::client_upgrade_tcp_stream(&mut cli_sock)
+            .await
+            .unwrap();
+        let cli_tel = Arc::new(BusTelemetryCounters::default());
+        let (cli_bus, _cli_ctrl_rx, mut video_rx, mut audio_rx, cli_guard) =
+            crate::tcp_transport::spawn_tcp_bus_with_media(
+                cli_sock,
+                TcpRole::Client,
+                &token,
+                cli_tel,
+            );
+        let session_bus = SessionBus::Tcp(cli_bus.clone());
+        assert!(session_bus.is_tcp_fallback());
+
+        let probe = ControlMessage::P0(P0InputMessage::MouseAction {
+            window_id: 77,
+            kind: MouseActionKind::Down,
+            x_norm: 0.5,
+            y_norm: 0.25,
+            button: 1,
+            delta_x: 0.0,
+            delta_y: 0.0,
+        });
+        session_bus.send(&probe).await.unwrap();
+        session_bus.send_keepalive_ping().await.unwrap();
+
+        let (srv_got, _srv_bus) = srv_task.await.unwrap();
+        assert_eq!(srv_got, probe);
+        let v = video_rx.recv().await.unwrap();
+        assert_eq!(v.window_id, 77);
+        assert!(v.is_keyframe);
+        let a = audio_rx.recv().await.unwrap();
+        assert_eq!(a.sample_rate_hz, 48_000);
+        drop(cli_guard);
+
+        // Tampered raw frame must fail upgrade when invalid magic sent and EOF must return false cleanly.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let reject_task = tokio::spawn(async move {
+            let (mut s, _) = listener2.accept().await.unwrap();
+            crate::tcp_transport::server_wait_tcp_upgrade(&mut s, std::time::Duration::from_secs(1))
+                .await
+        });
+        let mut bad_cli = TcpStream::connect(addr2).await.unwrap();
+        bad_cli.write_all(b"NOPE").await.unwrap();
+        bad_cli.shutdown().await.unwrap();
+        assert!(!reject_task.await.unwrap());
+
+        // Tampered AES-128-GCM ciphertext after valid STCP upgrade must terminate reader cleanly.
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let aead_reject_task = tokio::spawn(async move {
+            let (mut s, _) = listener3.accept().await.unwrap();
+            assert!(
+                crate::tcp_transport::server_wait_tcp_upgrade(
+                    &mut s,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+            );
+            let tel = Arc::new(BusTelemetryCounters::default());
+            let (_bus, mut ctrl_rx, _guard) =
+                crate::tcp_transport::spawn_tcp_bus(s, TcpRole::Server, &token, tel);
+            ctrl_rx.recv().await
+        });
+        let mut raw_cli = TcpStream::connect(addr3).await.unwrap();
+        crate::tcp_transport::client_upgrade_tcp_stream(&mut raw_cli)
+            .await
+            .unwrap();
+        let mut forged = vec![0, 0, 0, 24];
+        forged.extend_from_slice(&[0xFF; 24]);
+        raw_cli.write_all(&forged).await.unwrap();
+        raw_cli.flush().await.unwrap();
+        assert_eq!(aead_reject_task.await.unwrap(), None);
     }
 }

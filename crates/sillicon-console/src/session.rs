@@ -2,7 +2,7 @@
 //! + SlotManager + ViewportCoordinator + Seamless Shell & Self-Test Runners.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,14 +11,21 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sillicon_bus::endpoint::{
-    BusTelemetryCounters, BusTelemetrySnapshot, CloseEndpointOnDrop, build_server_endpoint,
-    connect_client_bus, spawn_incoming_dispatch, spawn_incoming_dispatch_with_media,
+    BusTelemetryCounters, BusTelemetrySnapshot, CloseEndpointsOnDrop,
+    build_dual_stack_server_endpoints, build_server_endpoint, connect_client_bus,
+    spawn_incoming_dispatch, spawn_incoming_dispatch_with_media,
     spawn_incoming_dispatch_with_video,
+};
+use socket2::{Domain, Protocol, Socket, Type};
+use sillicon_bus::tcp_transport::{
+    TcpRole, client_upgrade_tcp_stream, server_wait_tcp_upgrade, spawn_tcp_bus,
+    spawn_tcp_bus_with_media,
 };
 use sillicon_bus::{
     AudioCodecKind, ControlMessage, InteractiveHitRect, MouseActionKind, P0InputMessage,
     P1WindowMessage, P2BridgeMessage, P3BulkMessage, PriorityClass, QuinnControlBus,
-    RawAudioFrame, RawVideoFrame, RemoteCursorKind, RemoteWindowSummary, TouchCompatibilityTier,
+    RawAudioFrame, RawVideoFrame, RemoteCursorKind, RemoteWindowSummary, SessionBus,
+    TouchCompatibilityTier,
 };
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use sillicon_desktop_shell::{
@@ -55,7 +62,7 @@ use sillicon_wm::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, mpsc};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostProfile {
@@ -117,6 +124,86 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
         return false;
     }
     true
+}
+
+/// Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) back to plain IPv4.
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
+/// Normalizes user-entered host targets (`host`, `host:port`, `[ipv6]:port`, bare `ipv6`,
+/// or `scheme://host:port/`) into `(host, port)`.
+pub fn normalize_host_and_port(raw: &str, default_port: u16) -> (String, u16) {
+    let mut s = raw.trim();
+    for prefix in [
+        "sillicon://",
+        "vnc://",
+        "tcp://",
+        "https://",
+        "http://",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+            break;
+        }
+    }
+    s = s.trim().trim_end_matches('/');
+
+    if s.is_empty() {
+        return (String::new(), default_port);
+    }
+
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(default_port);
+        return (host.trim().to_owned(), port);
+    }
+
+    if let Ok(v6) = s.parse::<Ipv6Addr>() {
+        return (v6.to_string(), default_port);
+    }
+
+    if let Some((host, port_str)) = s.rsplit_once(':')
+        && !host.contains(':')
+        && !host.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+        && port > 0
+    {
+        return (host.trim().to_owned(), port);
+    }
+
+    (s.to_owned(), default_port)
+}
+
+/// Formats `(host, port)` safely for socket lookup, bracketing bare IPv6 literals.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]:{port}")
+    } else {
+        format!("{h}:{port}")
+    }
+}
+
+fn bind_ipv6_only_tcp_listener(port: u16) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_only_v6(true)?;
+    #[cfg(not(windows))]
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    sock.bind(&addr.into())?;
+    sock.listen(128)?;
+    let std_listener = std::net::TcpListener::from(sock);
+    TcpListener::from_std(std_listener)
 }
 
 #[cfg(target_os = "macos")]
@@ -335,6 +422,7 @@ pub struct ConsoleSharedSnapshot {
     pub discovered_hosts: Vec<DiscoveredHost>,
     pub connected_remote_addr: Option<String>,
     pub connected_pairing_code: Option<String>,
+    pub using_tcp_fallback: bool,
     pub remote_catalog_windows: Option<Vec<RemoteWindowSummary>>,
     pub remote_app_icons: HashMap<String, (u32, u32, Vec<u8>)>,
     pub remote_menu_bar: Option<(MacWindowId, String, Vec<RemoteMenuItem>)>,
@@ -381,6 +469,7 @@ impl Default for ConsoleSharedSnapshot {
             discovered_hosts: Vec::new(),
             connected_remote_addr: None,
             connected_pairing_code: None,
+            using_tcp_fallback: false,
             remote_catalog_windows: None,
             remote_app_icons: HashMap::new(),
             remote_menu_bar: None,
@@ -487,7 +576,7 @@ pub fn local_client_decode_caps(hw: &sillicon_hw_caps_t) -> ClientDecodeCaps {
 pub struct ConsoleRuntime {
     pub tokio_runtime: tokio::runtime::Runtime,
     pub shared: Arc<Mutex<ConsoleSharedSnapshot>>,
-    pub active_bus: Arc<Mutex<Option<QuinnControlBus>>>,
+    pub active_bus: Arc<Mutex<Option<SessionBus>>>,
     pub slot_manager: SlotManager,
     pub windows: Vec<ManagedRemoteWindow>,
     pub overflow_popups: Vec<(MacWindowId, MacWindowId, UvRect)>,
@@ -504,6 +593,7 @@ pub struct ConsoleRuntime {
     pub drag_enter_prestage: bool,
     pub virtual_smb_drive: bool,
     pub audio_enabled: bool,
+    pub allow_tcp_fallback: bool,
     pub headless_virtual_display: bool,
     pub bundle_rules: Vec<BundleRemapRule>,
     #[cfg_attr(not(feature = "dev-tools"), allow(dead_code))]
@@ -614,6 +704,7 @@ impl ConsoleRuntime {
             drag_enter_prestage: true,
             virtual_smb_drive: false,
             audio_enabled: true,
+            allow_tcp_fallback: false,
             headless_virtual_display: false,
             bundle_rules: vec![
                 BundleRemapRule {
@@ -868,8 +959,11 @@ impl ConsoleRuntime {
         let pass = password.to_string();
         let user = profile.username.clone();
         let is_loopback = profile.is_local_loopback;
-        let addr_str = format!("{}:{}", profile.address, profile.port);
-        let quic_host = format!("{}:{}", profile.address, profile.port.saturating_add(1));
+        let allow_tcp_fallback = self.allow_tcp_fallback;
+        let (norm_host, norm_port) = normalize_host_and_port(&profile.address, profile.port.max(1));
+        let addr_str = format_host_port(&norm_host, norm_port);
+        let quic_port = norm_port.saturating_add(1);
+        let quic_host = format_host_port(&norm_host, quic_port);
 
         let handle = self.tokio_runtime.spawn(async move {
             {
@@ -877,6 +971,7 @@ impl ConsoleRuntime {
                 s.connected = false;
                 s.connected_remote_addr = None;
                 s.connected_pairing_code = None;
+                s.using_tcp_fallback = false;
                 s.remote_catalog_windows = None;
                 s.status_line = format!("Connecting via SPEC-001/002 ({auth:?})...");
             }
@@ -935,10 +1030,13 @@ impl ConsoleRuntime {
                 }
             } else {
                 let tcp_res =
-                    tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr_str))
+                    tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr_str))
                         .await;
                 let mut stream = match tcp_res {
-                    Ok(Ok(stream)) => stream,
+                    Ok(Ok(stream)) => {
+                        let _ = stream.set_nodelay(true);
+                        stream
+                    }
                     Ok(Err(e)) => {
                         let mut s = shared.lock().await;
                         s.connected = false;
@@ -952,6 +1050,10 @@ impl ConsoleRuntime {
                         return;
                     }
                 };
+                let peer_quic_addr = stream
+                    .peer_addr()
+                    .ok()
+                    .map(|p| SocketAddr::new(normalize_ip(p.ip()), quic_port));
 
                 let creds = ClientCredentials {
                     username: user,
@@ -968,70 +1070,135 @@ impl ConsoleRuntime {
                     }
                 };
 
-                let Some(qaddr) = tokio::net::lookup_host(&quic_host)
-                    .await
-                    .ok()
-                    .and_then(|mut it| it.next())
-                else {
-                    let mut s = shared.lock().await;
-                    s.connected = false;
-                    s.status_line = format!("QUIC address resolve failed: {quic_host}");
-                    return;
+                let mut stream_opt = if allow_tcp_fallback {
+                    Some(stream)
+                } else {
+                    drop(stream);
+                    None
                 };
 
-                let (cli_ep, cli_conn) = match tokio::time::timeout(
-                    Duration::from_secs(8),
-                    connect_client_bus(qaddr, None),
-                )
-                .await
-                {
-                    Ok(Ok(pair)) => pair,
-                    Ok(Err(e)) => {
-                        let mut s = shared.lock().await;
-                        s.connected = false;
-                        s.status_line = format!("QUIC {qaddr} connect failed: {e}");
-                        return;
-                    }
-                    Err(_) => {
-                        let mut s = shared.lock().await;
-                        s.connected = false;
-                        s.status_line = format!("QUIC {qaddr} connect timed out");
-                        return;
+                let qaddr = match peer_quic_addr {
+                    Some(addr) => addr,
+                    None => {
+                        let Some(resolved) = tokio::net::lookup_host(&quic_host)
+                            .await
+                            .ok()
+                            .and_then(|mut it| it.next())
+                        else {
+                            let mut s = shared.lock().await;
+                            s.connected = false;
+                            s.status_line = format!("QUIC address resolve failed: {quic_host}");
+                            return;
+                        };
+                        resolved
                     }
                 };
 
                 let tel = Arc::new(BusTelemetryCounters::default());
-                let bus = QuinnControlBus::with_telemetry(cli_conn.clone(), tel.clone());
-                *active_bus.lock().await = Some(bus);
+                let quic_timeout = if allow_tcp_fallback {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(12)
+                };
+                let quic_attempt =
+                    tokio::time::timeout(quic_timeout, connect_client_bus(qaddr, None)).await;
+                let quic_res = match quic_attempt {
+                    Ok(Ok(pair)) => Ok(pair),
+                    Ok(Err(e)) => Err(format!("QUIC {qaddr} connect failed: {e}")),
+                    Err(_) => Err(format!("QUIC {qaddr} connect timed out")),
+                };
 
-                let (mut ctrl_rx, _video_rx) =
-                    spawn_incoming_dispatch_with_video(cli_conn.clone(), tel.clone());
+                let mut _keep_ep_alive = None;
+                let mut _keep_tcp_guard = None;
+                let (bus, mut ctrl_rx) = match quic_res {
+                    Ok((cli_ep, cli_conn)) => {
+                        drop(stream_opt.take());
+                        _keep_ep_alive = Some(cli_ep);
+                        let qbus = QuinnControlBus::with_telemetry(cli_conn.clone(), tel.clone());
+                        let (ctrl_rx, _video_rx) =
+                            spawn_incoming_dispatch_with_video(cli_conn, tel.clone());
+                        (SessionBus::Quic(qbus), ctrl_rx)
+                    }
+                    Err(quic_err) if allow_tcp_fallback => {
+                        let Some(mut stream) = stream_opt.take() else {
+                            let mut s = shared.lock().await;
+                            s.connected = false;
+                            s.status_line = quic_err;
+                            return;
+                        };
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            client_upgrade_tcp_stream(&mut stream),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {
+                                let (tbus, ctrl_rx, _v_rx, _a_rx, tcp_guard) =
+                                    spawn_tcp_bus_with_media(
+                                        stream,
+                                        TcpRole::Client,
+                                        &outcome.keys.quic_session_token,
+                                        tel.clone(),
+                                    );
+                                _keep_tcp_guard = Some(tcp_guard);
+                                (SessionBus::Tcp(tbus), ctrl_rx)
+                            }
+                            Ok(Err(tcp_err)) => {
+                                let mut s = shared.lock().await;
+                                s.connected = false;
+                                s.status_line = format!("{quic_err}; TCP fallback failed: {tcp_err}");
+                                return;
+                            }
+                            Err(_) => {
+                                let mut s = shared.lock().await;
+                                s.connected = false;
+                                s.status_line = format!("{quic_err}; TCP fallback timed out");
+                                return;
+                            }
+                        }
+                    }
+                    Err(quic_err) => {
+                        let mut s = shared.lock().await;
+                        s.connected = false;
+                        s.status_line = quic_err;
+                        return;
+                    }
+                };
+
+                *active_bus.lock().await = Some(bus.clone());
+                let is_tcp_fallback = bus.is_tcp_fallback();
                 {
                     let mut s = shared.lock().await;
                     s.connected = true;
                     s.connected_remote_addr = Some(addr_str.clone());
                     s.connected_pairing_code = Some(pass);
+                    s.using_tcp_fallback = is_tcp_fallback;
                     s.active_track = outcome.host_caps.track;
                     s.negotiated_profile = Some(outcome.media_profile);
-                    s.live_quic_rtt_ms = cli_conn.rtt().as_secs_f32() * 1000.0;
+                    s.live_quic_rtt_ms = bus.rtt_ms();
                     s.remote_menu_bar = None;
                     s.pending_remote_menu_window_id = None;
-                    s.status_line = format!(
-                        "Connected to {addr_str} ({})",
-                        outcome.authenticated_user
-                    );
+                    s.status_line = if is_tcp_fallback {
+                        format!("Connected to {addr_str} ({}, TCP fallback)", outcome.authenticated_user)
+                    } else {
+                        format!("Connected to {addr_str} ({})", outcome.authenticated_user)
+                    };
                 }
 
                 let shared_rx = shared.clone();
                 let active_bus_rx = active_bus.clone();
-                let _keep_ep_alive = cli_ep;
                 let mut requested_icons = HashSet::new();
                 let mut rtt_tick = tokio::time::interval(Duration::from_millis(500));
+                let mut ping_div = 0u64;
                 loop {
                     tokio::select! {
                         _ = rtt_tick.tick() => {
+                            ping_div = ping_div.wrapping_add(1);
+                            if ping_div % 4 == 0 {
+                                let _ = bus.send_keepalive_ping().await;
+                            }
                             let mut s = shared_rx.lock().await;
-                            s.live_quic_rtt_ms = cli_conn.rtt().as_secs_f32() * 1000.0;
+                            s.live_quic_rtt_ms = bus.rtt_ms();
                             s.bus_telemetry = tel.snapshot();
                         }
                         maybe_msg = ctrl_rx.recv() => {
@@ -1040,7 +1207,7 @@ impl ConsoleRuntime {
                             };
                             let mut s = shared_rx.lock().await;
                             s.bus_telemetry = tel.snapshot();
-                            s.live_quic_rtt_ms = cli_conn.rtt().as_secs_f32() * 1000.0;
+                            s.live_quic_rtt_ms = bus.rtt_ms();
                             match msg {
                                 ControlMessage::P1(P1WindowMessage::RemoteWindowCatalog {
                                     windows, ..
@@ -1103,6 +1270,7 @@ impl ConsoleRuntime {
                     s.connected = false;
                     s.connected_remote_addr = None;
                     s.connected_pairing_code = None;
+                    s.using_tcp_fallback = false;
                     s.negotiated_profile = None;
                     s.live_quic_rtt_ms = 0.0;
                     s.remote_app_icons.clear();
@@ -1127,6 +1295,7 @@ impl ConsoleRuntime {
             s.connected = false;
             s.connected_remote_addr = None;
             s.connected_pairing_code = None;
+            s.using_tcp_fallback = false;
             s.remote_catalog_windows = None;
             s.remote_app_icons.clear();
             s.remote_menu_bar = None;
@@ -1347,13 +1516,15 @@ impl ConsoleRuntime {
     }
 
     pub fn spawn_native_seamless_window(&mut self, window_id: MacWindowId, prefer_zh: bool) {
-        let (remote_addr, pairing_code) = if let Ok(s) = self.shared.try_lock() {
+        let (remote_addr, pairing_code, using_tcp_fallback) = if let Ok(s) = self.shared.try_lock()
+        {
             (
                 s.connected_remote_addr.clone(),
                 s.connected_pairing_code.clone(),
+                s.using_tcp_fallback,
             )
         } else {
-            (None, None)
+            (None, None, false)
         };
 
         if let Some(w) = self.windows.iter_mut().find(|w| w.window_id == window_id) {
@@ -1387,6 +1558,12 @@ impl ConsoleRuntime {
                 }
                 if !self.audio_enabled {
                     cmd.arg("--no-audio");
+                }
+                if self.allow_tcp_fallback {
+                    cmd.arg("--allow-tcp-fallback");
+                }
+                if using_tcp_fallback {
+                    cmd.arg("--prefer-tcp");
                 }
                 let _ = cmd.spawn();
             }
@@ -1553,7 +1730,7 @@ pub fn default_hit_rects() -> Vec<InteractiveHitRect> {
 
 async fn run_in_process_loopback_session(
     shared: Arc<Mutex<ConsoleSharedSnapshot>>,
-    active_bus: Arc<Mutex<Option<QuinnControlBus>>>,
+    active_bus: Arc<Mutex<Option<SessionBus>>>,
     host_caps: HostEncodeCaps,
     client_caps: ClientDecodeCaps,
     creds: ClientCredentials,
@@ -1601,7 +1778,7 @@ async fn run_in_process_loopback_session(
         .await
         .map_err(|e| e.to_string())?;
     let bus = QuinnControlBus::with_telemetry(cli_conn, telemetry.clone());
-    *active_bus.lock().await = Some(bus.clone());
+    *active_bus.lock().await = Some(SessionBus::Quic(bus));
     tokio::spawn(async move {
         let _keep_ep = cli_ep;
         tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -2264,6 +2441,802 @@ pub fn run_host_daemon_mode(port: u16, pairing_code: String) -> Result<(), Strin
     ))
 }
 
+#[derive(Clone)]
+struct HostSessionResources {
+    conn_counter: Arc<AtomicU64>,
+    stdin_ref: Arc<Mutex<Option<tokio::process::ChildStdin>>>,
+    b_tx: broadcast::Sender<BridgeOutboundEvent>,
+    cache_ref: Arc<Mutex<(String, Vec<RemoteWindowSummary>)>>,
+    icons_ref: Arc<Mutex<HashMap<String, (u32, u32, Vec<u8>)>>>,
+    refcounts_ref: Arc<Mutex<HashMap<u64, usize>>>,
+    audio_rc_ref: Arc<Mutex<usize>>,
+    shared_ref: Option<Arc<Mutex<ConsoleSharedSnapshot>>>,
+}
+
+async fn run_host_client_session(
+    conn_id: u64,
+    bus: SessionBus,
+    mut rx: mpsc::Receiver<ControlMessage>,
+    res: HostSessionResources,
+) {
+    let HostSessionResources {
+        conn_counter: _,
+        stdin_ref,
+        b_tx,
+        cache_ref,
+        icons_ref,
+        refcounts_ref,
+        audio_rc_ref,
+        shared_ref,
+    } = res;
+    let active_stream_wid = Arc::new(AtomicU64::new(0));
+    let audio_subscribed = Arc::new(AtomicBool::new(false));
+    let active_popups: Arc<std::sync::Mutex<HashSet<MacWindowId>>> =
+        Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let pending_icons: Arc<std::sync::Mutex<HashSet<String>>> =
+        Arc::new(std::sync::Mutex::new(HashSet::new()));
+
+    {
+        let (hname, list) = cache_ref.lock().await.clone();
+        if !list.is_empty() {
+            let _ = bus
+                .send(&ControlMessage::P1(P1WindowMessage::RemoteWindowCatalog {
+                    host_name: hname,
+                    windows: list,
+                }))
+                .await;
+        }
+        write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "list_windows"})).await;
+        write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "touch_status"})).await;
+    }
+
+    let mut sub = b_tx.subscribe();
+    let bus_out = bus.clone();
+    let stream_wid_out = active_stream_wid.clone();
+    let audio_sub_out = audio_subscribed.clone();
+    let popups_out = active_popups.clone();
+    let icons_out = pending_icons.clone();
+    let out_task = tokio::spawn(async move {
+        loop {
+            match sub.recv().await {
+                Ok(BridgeOutboundEvent::WindowsCatalog { host_name, windows }) => {
+                    if bus_out
+                        .send(&ControlMessage::P1(
+                            P1WindowMessage::RemoteWindowCatalog { host_name, windows },
+                        ))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(BridgeOutboundEvent::VideoFrame(vf)) => {
+                    let target_wid = stream_wid_out.load(Ordering::Relaxed);
+                    let is_active_popup = popups_out
+                        .lock()
+                        .is_ok_and(|p| p.contains(&vf.window_id));
+                    if (target_wid != 0 && vf.window_id == target_wid)
+                        || is_active_popup
+                    {
+                        if bus_out.send_video_frame(&vf).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Ok(BridgeOutboundEvent::AudioFrame(af)) => {
+                    if audio_sub_out.load(Ordering::Relaxed)
+                        && bus_out.send_audio_frame(&af).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(BridgeOutboundEvent::ClipboardChanged {
+                    sequence,
+                    text,
+                    image_bytes,
+                    mime_types,
+                }) => {
+                    let _ = bus_out
+                        .send(&ControlMessage::P2(P2BridgeMessage::ClipboardMetadata {
+                            sequence,
+                            mime_types,
+                            inline_utf8_text: text,
+                            promised_image_bytes: image_bytes,
+                        }))
+                        .await;
+                }
+                Ok(BridgeOutboundEvent::ClipboardImageData { sequence, png }) => {
+                    let chunk_sz = 64 * 1024usize;
+                    let total = png.len();
+                    let mut offset = 0usize;
+                    if total == 0 {
+                        continue;
+                    }
+                    while offset < total {
+                        let end = (offset + chunk_sz).min(total);
+                        let eof = end >= total;
+                        let _ = bus_out
+                            .send(&ControlMessage::P3(
+                                P3BulkMessage::ClipboardImagePullChunk {
+                                    sequence,
+                                    offset: offset as u64,
+                                    eof,
+                                    chunk: png[offset..end].to_vec(),
+                                },
+                            ))
+                            .await;
+                        offset = end;
+                    }
+                }
+                Ok(BridgeOutboundEvent::CursorShape {
+                    window_id,
+                    cursor_kind,
+                }) => {
+                    let target_wid = stream_wid_out.load(Ordering::Relaxed);
+                    if target_wid != 0
+                        && window_id == target_wid
+                        && bus_out
+                            .send(&ControlMessage::P1(
+                                P1WindowMessage::CursorShapeUpdate {
+                                    window_id,
+                                    cursor_kind,
+                                },
+                            ))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(BridgeOutboundEvent::OverflowPopup {
+                    popup_id,
+                    parent_id,
+                    rel_x,
+                    rel_y,
+                    width,
+                    height,
+                    visible,
+                }) => {
+                    let target_wid = stream_wid_out.load(Ordering::Relaxed);
+                    if target_wid != 0 && parent_id == target_wid {
+                        if let Ok(mut set) = popups_out.lock() {
+                            if visible {
+                                set.insert(popup_id);
+                            } else {
+                                set.remove(&popup_id);
+                            }
+                        }
+                        if bus_out
+                            .send(&ControlMessage::P1(
+                                P1WindowMessage::OverflowPopupDelta {
+                                    popup_id,
+                                    parent_id,
+                                    frame_pt: RectPt {
+                                        x: rel_x,
+                                        y: rel_y,
+                                        width,
+                                        height,
+                                    },
+                                    visible,
+                                },
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+                Ok(BridgeOutboundEvent::AppIcon {
+                    bundle_id,
+                    width_px,
+                    height_px,
+                    rgba,
+                }) => {
+                    let wanted = icons_out
+                        .lock()
+                        .is_ok_and(|mut set| set.remove(&bundle_id));
+                    if wanted {
+                        let _ = bus_out
+                            .send(&ControlMessage::P2(
+                                P2BridgeMessage::AppIconResponse {
+                                    bundle_id,
+                                    width_px,
+                                    height_px,
+                                    rgba_bytes: rgba,
+                                },
+                            ))
+                            .await;
+                    }
+                }
+                Ok(BridgeOutboundEvent::MenuBarTree {
+                    window_id,
+                    bundle_id,
+                    menu_json,
+                }) => {
+                    let target_wid = stream_wid_out.load(Ordering::Relaxed);
+                    if target_wid == 0 || window_id == target_wid || window_id == 0 {
+                        let _ = bus_out
+                            .send(&ControlMessage::P1(
+                                P1WindowMessage::LazyGlobalMenuTreeJson {
+                                    bundle_id,
+                                    menu_json,
+                                },
+                            ))
+                            .await;
+                    }
+                }
+                Ok(BridgeOutboundEvent::TouchStatus {
+                    active_tier,
+                    driverkit_connected,
+                }) => {
+                    let _ = bus_out
+                        .send(&ControlMessage::P2(P2BridgeMessage::TouchDriverStatus {
+                            active_tier,
+                            driverkit_connected,
+                        }))
+                        .await;
+                }
+                Ok(BridgeOutboundEvent::ImeCaret {
+                    window_id,
+                    caret_rect_pt,
+                }) => {
+                    let target_wid = stream_wid_out.load(Ordering::Relaxed);
+                    if target_wid != 0 && window_id == target_wid {
+                        let _ = bus_out
+                            .send(&ControlMessage::P0(P0InputMessage::ImeCaretSync {
+                                window_id,
+                                caret_rect_pt,
+                                preedit_text: None,
+                            }))
+                            .await;
+                    }
+                }
+                Ok(BridgeOutboundEvent::TitlebarHits {
+                    window_id,
+                    top_bar_height_pt,
+                    interactive_rects,
+                }) => {
+                    let target_wid = stream_wid_out.load(Ordering::Relaxed);
+                    if target_wid != 0 && window_id == target_wid {
+                        let _ = bus_out
+                            .send(&ControlMessage::P1(
+                                P1WindowMessage::TitlebarHitRectTable {
+                                    window_id,
+                                    top_bar_height_pt,
+                                    interactive_rects,
+                                },
+                            ))
+                            .await;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+
+    struct IncomingFileDropTransfer {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+        clean_name: String,
+        bytes_written: u64,
+    }
+    let mut rx_clip_bufs: HashMap<u64, Vec<u8>> = HashMap::new();
+    let mut active_drops: HashMap<u64, IncomingFileDropTransfer> = HashMap::new();
+
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            ControlMessage::P1(P1WindowMessage::StreamWindowRequest {
+                window_id,
+                width_px,
+                height_px,
+                fps,
+                prefer_hevc,
+                prefer_444,
+            }) => {
+                let prev_wid = active_stream_wid.swap(window_id, Ordering::Relaxed);
+                if prev_wid != 0 && prev_wid != window_id {
+                    if let Ok(mut set) = active_popups.lock() {
+                        set.clear();
+                    }
+                    let should_stop = {
+                        let mut counts = refcounts_ref.lock().await;
+                        if let Some(c) = counts.get_mut(&prev_wid) {
+                            *c = c.saturating_sub(1);
+                            if *c == 0 {
+                                counts.remove(&prev_wid);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if should_stop {
+                        write_agent_cmd(
+                            &stdin_ref,
+                            serde_json::json!({"cmd": "stop_stream", "windowId": prev_wid as u32}),
+                        )
+                        .await;
+                    }
+                }
+                let need_start = if prev_wid != window_id {
+                    let mut counts = refcounts_ref.lock().await;
+                    let entry = counts.entry(window_id).or_insert(0);
+                    *entry += 1;
+                    *entry == 1
+                } else {
+                    false
+                };
+                if need_start {
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({
+                            "cmd": "start_stream",
+                            "windowId": window_id as u32,
+                            "widthPx": width_px,
+                            "heightPx": height_px,
+                            "fps": fps,
+                            "preferHevc": prefer_hevc,
+                            "prefer444": prefer_444
+                        }),
+                    )
+                    .await;
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({
+                            "cmd": "get_titlebar_hits",
+                            "windowId": window_id as u32
+                        }),
+                    )
+                    .await;
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({"cmd": "touch_status"}),
+                    )
+                    .await;
+                } else {
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({
+                            "cmd": "force_keyframe",
+                            "windowId": window_id as u32
+                        }),
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::P1(P1WindowMessage::AudioStreamControl {
+                enabled,
+                prefer_aac_eld,
+            }) => {
+                if enabled && !audio_subscribed.swap(true, Ordering::Relaxed) {
+                    let mut rc = audio_rc_ref.lock().await;
+                    *rc += 1;
+                    if *rc == 1 {
+                        write_agent_cmd(
+                            &stdin_ref,
+                            serde_json::json!({
+                                "cmd": "start_audio",
+                                "preferAacEld": prefer_aac_eld
+                            }),
+                        )
+                        .await;
+                    }
+                } else if !enabled && audio_subscribed.swap(false, Ordering::Relaxed) {
+                    let mut rc = audio_rc_ref.lock().await;
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        write_agent_cmd(
+                            &stdin_ref,
+                            serde_json::json!({"cmd": "stop_audio"}),
+                        )
+                        .await;
+                    }
+                }
+            }
+            ControlMessage::P1(P1WindowMessage::SlotTableUpdate { slots }) => {
+                let vd_active = match &shared_ref {
+                    Some(sh) => sh.lock().await.virtual_display_active,
+                    None => false,
+                };
+                if vd_active {
+                    for sl in slots {
+                        write_agent_cmd(
+                            &stdin_ref,
+                            serde_json::json!({
+                                "cmd": "tile_slot",
+                                "windowId": sl.window_id as u32,
+                                "displayIndex": sl.virtual_display_id as usize,
+                                "uMin": sl.uv_crop.u_min,
+                                "vMin": sl.uv_crop.v_min,
+                                "uMax": sl.uv_crop.u_max,
+                                "vMax": sl.uv_crop.v_max
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            ControlMessage::P1(P1WindowMessage::RefreshWindowCatalogRequest) => {
+                write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "list_windows"}))
+                    .await;
+            }
+            ControlMessage::P1(P1WindowMessage::LaunchRemoteAppRequest {
+                app_name_or_bundle,
+            }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({"cmd": "launch_app", "app": app_name_or_bundle}),
+                )
+                .await;
+            }
+            ControlMessage::P1(P1WindowMessage::CloseRemoteWindowRequest {
+                window_id,
+            }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({"cmd": "close_window", "windowId": window_id as u32}),
+                )
+                .await;
+            }
+            ControlMessage::P1(P1WindowMessage::RequestLazyMenuBar { window_id }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({"cmd": "get_menu_bar", "windowId": window_id as u32}),
+                )
+                .await;
+            }
+            ControlMessage::P1(P1WindowMessage::InvokeMenuBarItem { window_id, path }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "invoke_menu_item",
+                        "windowId": window_id as u32,
+                        "menuPath": path
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P0(P0InputMessage::MultiTouchFrame {
+                window_id,
+                tier,
+                contacts,
+            }) => {
+                let tier_str = format!("{tier:?}");
+                let contacts_json: Vec<serde_json::Value> = contacts
+                    .into_iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "contactId": c.contact_id,
+                            "xNorm": c.x_norm,
+                            "yNorm": c.y_norm,
+                            "pressure": c.pressure,
+                            "altitudeRad": c.altitude_rad,
+                            "azimuthRad": c.azimuth_rad
+                        })
+                    })
+                    .collect();
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "multitouch",
+                        "windowId": window_id as u32,
+                        "tier": tier_str,
+                        "contacts": contacts_json
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P0(P0InputMessage::WindowResizeIntent30Hz {
+                window_id,
+                requested_width_pt,
+                requested_height_pt,
+            }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "resize_window",
+                        "windowId": window_id as u32,
+                        "widthPt": requested_width_pt,
+                        "heightPt": requested_height_pt
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P0(P0InputMessage::MouseAction {
+                window_id,
+                kind,
+                x_norm,
+                y_norm,
+                button,
+                delta_x,
+                delta_y,
+            }) => {
+                let kind_str = match kind {
+                    MouseActionKind::Move => "move",
+                    MouseActionKind::Down => "down",
+                    MouseActionKind::Up => "up",
+                    MouseActionKind::Scroll => "scroll",
+                };
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "mouse",
+                        "windowId": window_id as u32,
+                        "kind": kind_str,
+                        "xNorm": x_norm,
+                        "yNorm": y_norm,
+                        "button": button,
+                        "deltaX": delta_x,
+                        "deltaY": delta_y
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P0(P0InputMessage::KeyEvent {
+                window_id,
+                target_bundle_id,
+                hid_usage_code,
+                pressed,
+                remap_ctrl_to_cmd,
+            }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "key",
+                        "windowId": window_id as u32,
+                        "bundleId": target_bundle_id,
+                        "hidUsage": hid_usage_code,
+                        "pressed": pressed,
+                        "remapCtrlToCmd": remap_ctrl_to_cmd
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P0(P0InputMessage::UnicodeTextInput { window_id, text }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "unicode_text",
+                        "windowId": window_id as u32,
+                        "text": text
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P2(P2BridgeMessage::AppIconRequest { bundle_id }) => {
+                let cached = icons_ref.lock().await.get(&bundle_id).cloned();
+                if let Some((width_px, height_px, rgba_bytes)) = cached {
+                    let _ = bus
+                        .send(&ControlMessage::P2(P2BridgeMessage::AppIconResponse {
+                            bundle_id,
+                            width_px,
+                            height_px,
+                            rgba_bytes,
+                        }))
+                        .await;
+                } else {
+                    if let Ok(mut set) = pending_icons.lock() {
+                        set.insert(bundle_id.clone());
+                    }
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({
+                            "cmd": "get_app_icon",
+                            "bundleId": bundle_id
+                        }),
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::P2(P2BridgeMessage::ClipboardImagePullRequest {
+                sequence,
+            }) => {
+                write_agent_cmd(
+                    &stdin_ref,
+                    serde_json::json!({
+                        "cmd": "pull_clipboard_image",
+                        "sequence": sequence
+                    }),
+                )
+                .await;
+            }
+            ControlMessage::P2(P2BridgeMessage::ClipboardMetadata {
+                sequence,
+                inline_utf8_text,
+                promised_image_bytes,
+                ..
+            }) => {
+                if promised_image_bytes.is_some() {
+                    let _ = bus
+                        .send(&ControlMessage::P2(
+                            P2BridgeMessage::ClipboardImagePullRequest { sequence },
+                        ))
+                        .await;
+                } else if let Some(text) = inline_utf8_text {
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({
+                            "cmd": "set_clipboard",
+                            "text": text
+                        }),
+                    )
+                    .await;
+                }
+            }
+            ControlMessage::P3(P3BulkMessage::ClipboardImagePullChunk {
+                sequence,
+                offset: _,
+                eof,
+                chunk,
+            }) => {
+                let buf = rx_clip_bufs.entry(sequence).or_default();
+                if buf.len().saturating_add(chunk.len()) <= 16 * 1024 * 1024 {
+                    buf.extend_from_slice(&chunk);
+                }
+                if eof && let Some(full) = rx_clip_bufs.remove(&sequence) {
+                    let tmp_path = std::env::temp_dir()
+                        .join(format!("sillicon-clip-{conn_id}-{sequence}.png"));
+                    if std::fs::write(&tmp_path, &full).is_ok() {
+                        write_agent_cmd(
+                            &stdin_ref,
+                            serde_json::json!({
+                                "cmd": "set_clipboard_image",
+                                "path": tmp_path.to_string_lossy()
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+            ControlMessage::P3(P3BulkMessage::DragEnterFileChunk {
+                transfer_id,
+                relative_name,
+                offset: _,
+                eof,
+                chunk,
+            }) => {
+                use std::io::Write as _;
+                if !active_drops.contains_key(&transfer_id) {
+                    let dir = host_downloads_sillicon_dir();
+                    if std::fs::create_dir_all(&dir).is_ok() {
+                        let clean_name = sanitize_drop_filename(&relative_name);
+                        let dest = unique_download_path(&dir, &clean_name);
+                        if let Ok(file) = std::fs::File::create(&dest) {
+                            active_drops.insert(
+                                transfer_id,
+                                IncomingFileDropTransfer {
+                                    file,
+                                    path: dest,
+                                    clean_name,
+                                    bytes_written: 0,
+                                },
+                            );
+                        }
+                    }
+                }
+                if let Some(st) = active_drops.get_mut(&transfer_id)
+                    && st.bytes_written.saturating_add(chunk.len() as u64)
+                        <= 512 * 1024 * 1024
+                    && st.file.write_all(&chunk).is_ok()
+                {
+                    st.bytes_written =
+                        st.bytes_written.saturating_add(chunk.len() as u64);
+                }
+                if eof && let Some(mut st) = active_drops.remove(&transfer_id) {
+                    let _ = st.file.flush();
+                    let path_str = st.path.to_string_lossy().to_string();
+                    let cur_wid = active_stream_wid.load(Ordering::Relaxed);
+                    write_agent_cmd(
+                        &stdin_ref,
+                        serde_json::json!({
+                            "cmd": "file_dropped",
+                            "path": path_str,
+                            "windowId": cur_wid as u32
+                        }),
+                    )
+                    .await;
+                    let _ = bus
+                        .send(&ControlMessage::P2(
+                            P2BridgeMessage::FileTransferComplete {
+                                transfer_id,
+                                relative_name: st.clean_name,
+                                saved_path: path_str,
+                                total_bytes: st.bytes_written,
+                            },
+                        ))
+                        .await;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if audio_subscribed.swap(false, Ordering::Relaxed) {
+        let mut rc = audio_rc_ref.lock().await;
+        *rc = rc.saturating_sub(1);
+        if *rc == 0 {
+            write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "stop_audio"})).await;
+        }
+    }
+    let prev_wid = active_stream_wid.swap(0, Ordering::Relaxed);
+    if prev_wid != 0 {
+        let should_stop = {
+            let mut counts = refcounts_ref.lock().await;
+            if let Some(c) = counts.get_mut(&prev_wid) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    counts.remove(&prev_wid);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if should_stop {
+            write_agent_cmd(
+                &stdin_ref,
+                serde_json::json!({"cmd": "stop_stream", "windowId": prev_wid as u32}),
+            )
+            .await;
+        }
+    }
+    write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "release_modifiers"})).await;
+    out_task.abort();
+}
+
+fn spawn_tcp_handshake_conn(
+    mut sock: TcpStream,
+    peer: SocketAddr,
+    port: u16,
+    quic_port: u16,
+    host_caps: HostEncodeCaps,
+    pairing_code: String,
+    norm_expected: String,
+    res: HostSessionResources,
+) {
+    tokio::spawn(async move {
+        let _ = sock.set_nodelay(true);
+        let Ok(outcome) = run_server_handshake(&mut sock, &host_caps, |_u, p| {
+            let got_digits = normalize_pairing_code(p);
+            pairing_code.is_empty()
+                || p == pairing_code
+                || (!norm_expected.is_empty() && got_digits == norm_expected)
+        })
+        .await
+        else {
+            return;
+        };
+
+        if let Some(sh) = &res.shared_ref {
+            let mut s = sh.lock().await;
+            s.host_connected_clients += 1;
+            s.host_server_status = format!("TCP {port} / QUIC {quic_port} ({peer})");
+        }
+
+        if server_wait_tcp_upgrade(&mut sock, Duration::from_secs(15)).await {
+            if let Some(sh) = &res.shared_ref {
+                let mut s = sh.lock().await;
+                s.host_server_status = format!("TCP {port} / QUIC {quic_port} ({peer}, TCP)");
+            }
+            let conn_id = res.conn_counter.fetch_add(1, Ordering::Relaxed);
+            let tel = Arc::new(BusTelemetryCounters::default());
+            let (tcp_bus, rx, _tcp_guard) = spawn_tcp_bus(
+                sock,
+                TcpRole::Server,
+                &outcome.keys.quic_session_token,
+                tel,
+            );
+            run_host_client_session(conn_id, SessionBus::Tcp(tcp_bus), rx, res).await;
+        }
+    });
+}
+
 async fn run_host_server_loop(
     port: u16,
     pairing_code: String,
@@ -2285,13 +3258,11 @@ async fn run_host_server_loop(
     let tcp_listener = TcpListener::bind(&tcp_addr)
         .await
         .map_err(|e| format!("Bind {tcp_addr} failed: {e}"))?;
-    let (quic_ep, _) = build_server_endpoint(
-        format!("0.0.0.0:{quic_port}")
-            .parse()
-            .map_err(|e: std::net::AddrParseError| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    let _quic_ep_guard = CloseEndpointOnDrop(quic_ep.clone());
+    let tcp_v6_listener = bind_ipv6_only_tcp_listener(port).ok();
+    let (quic_eps, _) = build_dual_stack_server_endpoints(quic_port).map_err(|e| e.to_string())?;
+    let _quic_eps_guard = CloseEndpointsOnDrop(quic_eps.clone());
+    let has_dual_stack =
+        tcp_v6_listener.is_some() || quic_eps.iter().any(|ep| ep.local_addr().is_ok_and(|a| a.is_ipv6()));
 
     let host_name = detect_mac_host_name();
     let beacon = HostDiscoveryBeacon::new(
@@ -2329,7 +3300,8 @@ async fn run_host_server_loop(
         let mut s = sh.lock().await;
         s.host_server_running = true;
         s.host_server_port = port;
-        s.host_server_status = format!("TCP {port} / QUIC {quic_port}");
+        let stack_label = if has_dual_stack { "IPv4+IPv6" } else { "IPv4" };
+        s.host_server_status = format!("TCP {port} / QUIC {quic_port} ({stack_label})");
     }
 
     let (bridge_tx, _) = broadcast::channel::<BridgeOutboundEvent>(256);
@@ -2757,785 +3729,95 @@ async fn run_host_server_loop(
 
     let stream_refcounts: Arc<Mutex<HashMap<u64, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let audio_refcount: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-    let conn_counter = Arc::new(AtomicU64::new(1));
-    let quic_stdin = agent_stdin.clone();
-    let quic_btx = bridge_tx.clone();
-    let quic_cache = cached_catalog.clone();
-    let quic_icons = host_icon_cache.clone();
-    let quic_refcounts = stream_refcounts.clone();
-    let quic_audio_rc = audio_refcount.clone();
-    let quic_shared = shared.clone();
-    let quic_task = tokio::spawn(async move {
-        while let Some(incoming) = quic_ep.accept().await {
-            let conn_id = conn_counter.fetch_add(1, Ordering::Relaxed);
-            let stdin_ref = quic_stdin.clone();
-            let b_tx = quic_btx.clone();
-            let cache_ref = quic_cache.clone();
-            let icons_ref = quic_icons.clone();
-            let refcounts_ref = quic_refcounts.clone();
-            let audio_rc_ref = quic_audio_rc.clone();
-            let shared_ref = quic_shared.clone();
-            tokio::spawn(async move {
-                let Ok(conn) = incoming.await else {
-                    return;
-                };
-                let tel = Arc::new(BusTelemetryCounters::default());
-                let bus = QuinnControlBus::with_telemetry(conn.clone(), tel.clone());
-                let mut rx = spawn_incoming_dispatch(conn, tel);
-                let active_stream_wid = Arc::new(AtomicU64::new(0));
-                let audio_subscribed = Arc::new(AtomicBool::new(false));
-                let active_popups: Arc<std::sync::Mutex<HashSet<MacWindowId>>> =
-                    Arc::new(std::sync::Mutex::new(HashSet::new()));
-                let pending_icons: Arc<std::sync::Mutex<HashSet<String>>> =
-                    Arc::new(std::sync::Mutex::new(HashSet::new()));
-
-                {
-                    let (hname, list) = cache_ref.lock().await.clone();
-                    if !list.is_empty() {
-                        let _ = bus
-                            .send(&ControlMessage::P1(P1WindowMessage::RemoteWindowCatalog {
-                                host_name: hname,
-                                windows: list,
-                            }))
-                            .await;
-                    }
-                    write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "list_windows"})).await;
-                    write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "touch_status"})).await;
-                }
-
-                let mut sub = b_tx.subscribe();
-                let bus_out = bus.clone();
-                let stream_wid_out = active_stream_wid.clone();
-                let audio_sub_out = audio_subscribed.clone();
-                let popups_out = active_popups.clone();
-                let icons_out = pending_icons.clone();
-                let out_task = tokio::spawn(async move {
-                    loop {
-                        match sub.recv().await {
-                            Ok(BridgeOutboundEvent::WindowsCatalog { host_name, windows }) => {
-                                if bus_out
-                                    .send(&ControlMessage::P1(
-                                        P1WindowMessage::RemoteWindowCatalog { host_name, windows },
-                                    ))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::VideoFrame(vf)) => {
-                                let target_wid = stream_wid_out.load(Ordering::Relaxed);
-                                let is_active_popup = popups_out
-                                    .lock()
-                                    .is_ok_and(|p| p.contains(&vf.window_id));
-                                if (target_wid != 0 && vf.window_id == target_wid)
-                                    || is_active_popup
-                                {
-                                    if bus_out.send_video_frame(&vf).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::AudioFrame(af)) => {
-                                if audio_sub_out.load(Ordering::Relaxed)
-                                    && bus_out.send_audio_frame(&af).await.is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::ClipboardChanged {
-                                sequence,
-                                text,
-                                image_bytes,
-                                mime_types,
-                            }) => {
-                                let _ = bus_out
-                                    .send(&ControlMessage::P2(P2BridgeMessage::ClipboardMetadata {
-                                        sequence,
-                                        mime_types,
-                                        inline_utf8_text: text,
-                                        promised_image_bytes: image_bytes,
-                                    }))
-                                    .await;
-                            }
-                            Ok(BridgeOutboundEvent::ClipboardImageData { sequence, png }) => {
-                                let chunk_sz = 64 * 1024usize;
-                                let total = png.len();
-                                let mut offset = 0usize;
-                                if total == 0 {
-                                    continue;
-                                }
-                                while offset < total {
-                                    let end = (offset + chunk_sz).min(total);
-                                    let eof = end >= total;
-                                    let _ = bus_out
-                                        .send(&ControlMessage::P3(
-                                            P3BulkMessage::ClipboardImagePullChunk {
-                                                sequence,
-                                                offset: offset as u64,
-                                                eof,
-                                                chunk: png[offset..end].to_vec(),
-                                            },
-                                        ))
-                                        .await;
-                                    offset = end;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::CursorShape {
-                                window_id,
-                                cursor_kind,
-                            }) => {
-                                let target_wid = stream_wid_out.load(Ordering::Relaxed);
-                                if target_wid != 0
-                                    && window_id == target_wid
-                                    && bus_out
-                                        .send(&ControlMessage::P1(
-                                            P1WindowMessage::CursorShapeUpdate {
-                                                window_id,
-                                                cursor_kind,
-                                            },
-                                        ))
-                                        .await
-                                        .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::OverflowPopup {
-                                popup_id,
-                                parent_id,
-                                rel_x,
-                                rel_y,
-                                width,
-                                height,
-                                visible,
-                            }) => {
-                                let target_wid = stream_wid_out.load(Ordering::Relaxed);
-                                if target_wid != 0 && parent_id == target_wid {
-                                    if let Ok(mut set) = popups_out.lock() {
-                                        if visible {
-                                            set.insert(popup_id);
-                                        } else {
-                                            set.remove(&popup_id);
-                                        }
-                                    }
-                                    if bus_out
-                                        .send(&ControlMessage::P1(
-                                            P1WindowMessage::OverflowPopupDelta {
-                                                popup_id,
-                                                parent_id,
-                                                frame_pt: RectPt {
-                                                    x: rel_x,
-                                                    y: rel_y,
-                                                    width,
-                                                    height,
-                                                },
-                                                visible,
-                                            },
-                                        ))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::AppIcon {
-                                bundle_id,
-                                width_px,
-                                height_px,
-                                rgba,
-                            }) => {
-                                let wanted = icons_out
-                                    .lock()
-                                    .is_ok_and(|mut set| set.remove(&bundle_id));
-                                if wanted {
-                                    let _ = bus_out
-                                        .send(&ControlMessage::P2(
-                                            P2BridgeMessage::AppIconResponse {
-                                                bundle_id,
-                                                width_px,
-                                                height_px,
-                                                rgba_bytes: rgba,
-                                            },
-                                        ))
-                                        .await;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::MenuBarTree {
-                                window_id,
-                                bundle_id,
-                                menu_json,
-                            }) => {
-                                let target_wid = stream_wid_out.load(Ordering::Relaxed);
-                                if target_wid == 0 || window_id == target_wid || window_id == 0 {
-                                    let _ = bus_out
-                                        .send(&ControlMessage::P1(
-                                            P1WindowMessage::LazyGlobalMenuTreeJson {
-                                                bundle_id,
-                                                menu_json,
-                                            },
-                                        ))
-                                        .await;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::TouchStatus {
-                                active_tier,
-                                driverkit_connected,
-                            }) => {
-                                let _ = bus_out
-                                    .send(&ControlMessage::P2(P2BridgeMessage::TouchDriverStatus {
-                                        active_tier,
-                                        driverkit_connected,
-                                    }))
-                                    .await;
-                            }
-                            Ok(BridgeOutboundEvent::ImeCaret {
-                                window_id,
-                                caret_rect_pt,
-                            }) => {
-                                let target_wid = stream_wid_out.load(Ordering::Relaxed);
-                                if target_wid != 0 && window_id == target_wid {
-                                    let _ = bus_out
-                                        .send(&ControlMessage::P0(P0InputMessage::ImeCaretSync {
-                                            window_id,
-                                            caret_rect_pt,
-                                            preedit_text: None,
-                                        }))
-                                        .await;
-                                }
-                            }
-                            Ok(BridgeOutboundEvent::TitlebarHits {
-                                window_id,
-                                top_bar_height_pt,
-                                interactive_rects,
-                            }) => {
-                                let target_wid = stream_wid_out.load(Ordering::Relaxed);
-                                if target_wid != 0 && window_id == target_wid {
-                                    let _ = bus_out
-                                        .send(&ControlMessage::P1(
-                                            P1WindowMessage::TitlebarHitRectTable {
-                                                window_id,
-                                                top_bar_height_pt,
-                                                interactive_rects,
-                                            },
-                                        ))
-                                        .await;
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                });
-
-                struct IncomingFileDropTransfer {
-                    file: std::fs::File,
-                    path: std::path::PathBuf,
-                    clean_name: String,
-                    bytes_written: u64,
-                }
-                let mut rx_clip_bufs: HashMap<u64, Vec<u8>> = HashMap::new();
-                let mut active_drops: HashMap<u64, IncomingFileDropTransfer> = HashMap::new();
-
-                while let Some(msg) = rx.recv().await {
-                    match msg {
-                        ControlMessage::P1(P1WindowMessage::StreamWindowRequest {
-                            window_id,
-                            width_px,
-                            height_px,
-                            fps,
-                            prefer_hevc,
-                            prefer_444,
-                        }) => {
-                            let prev_wid = active_stream_wid.swap(window_id, Ordering::Relaxed);
-                            if prev_wid != 0 && prev_wid != window_id {
-                                if let Ok(mut set) = active_popups.lock() {
-                                    set.clear();
-                                }
-                                let should_stop = {
-                                    let mut counts = refcounts_ref.lock().await;
-                                    if let Some(c) = counts.get_mut(&prev_wid) {
-                                        *c = c.saturating_sub(1);
-                                        if *c == 0 {
-                                            counts.remove(&prev_wid);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                };
-                                if should_stop {
-                                    write_agent_cmd(
-                                        &stdin_ref,
-                                        serde_json::json!({"cmd": "stop_stream", "windowId": prev_wid as u32}),
-                                    )
-                                    .await;
-                                }
-                            }
-                            let need_start = if prev_wid != window_id {
-                                let mut counts = refcounts_ref.lock().await;
-                                let entry = counts.entry(window_id).or_insert(0);
-                                *entry += 1;
-                                *entry == 1
-                            } else {
-                                false
-                            };
-                            if need_start {
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({
-                                        "cmd": "start_stream",
-                                        "windowId": window_id as u32,
-                                        "widthPx": width_px,
-                                        "heightPx": height_px,
-                                        "fps": fps,
-                                        "preferHevc": prefer_hevc,
-                                        "prefer444": prefer_444
-                                    }),
-                                )
-                                .await;
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({
-                                        "cmd": "get_titlebar_hits",
-                                        "windowId": window_id as u32
-                                    }),
-                                )
-                                .await;
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({"cmd": "touch_status"}),
-                                )
-                                .await;
-                            } else {
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({
-                                        "cmd": "force_keyframe",
-                                        "windowId": window_id as u32
-                                    }),
-                                )
-                                .await;
-                            }
-                        }
-                        ControlMessage::P1(P1WindowMessage::AudioStreamControl {
-                            enabled,
-                            prefer_aac_eld,
-                        }) => {
-                            if enabled && !audio_subscribed.swap(true, Ordering::Relaxed) {
-                                let mut rc = audio_rc_ref.lock().await;
-                                *rc += 1;
-                                if *rc == 1 {
-                                    write_agent_cmd(
-                                        &stdin_ref,
-                                        serde_json::json!({
-                                            "cmd": "start_audio",
-                                            "preferAacEld": prefer_aac_eld
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            } else if !enabled && audio_subscribed.swap(false, Ordering::Relaxed) {
-                                let mut rc = audio_rc_ref.lock().await;
-                                *rc = rc.saturating_sub(1);
-                                if *rc == 0 {
-                                    write_agent_cmd(
-                                        &stdin_ref,
-                                        serde_json::json!({"cmd": "stop_audio"}),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        ControlMessage::P1(P1WindowMessage::SlotTableUpdate { slots }) => {
-                            let vd_active = match &shared_ref {
-                                Some(sh) => sh.lock().await.virtual_display_active,
-                                None => false,
-                            };
-                            if vd_active {
-                                for sl in slots {
-                                    write_agent_cmd(
-                                        &stdin_ref,
-                                        serde_json::json!({
-                                            "cmd": "tile_slot",
-                                            "windowId": sl.window_id as u32,
-                                            "displayIndex": sl.virtual_display_id as usize,
-                                            "uMin": sl.uv_crop.u_min,
-                                            "vMin": sl.uv_crop.v_min,
-                                            "uMax": sl.uv_crop.u_max,
-                                            "vMax": sl.uv_crop.v_max
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        ControlMessage::P1(P1WindowMessage::RefreshWindowCatalogRequest) => {
-                            write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "list_windows"}))
-                                .await;
-                        }
-                        ControlMessage::P1(P1WindowMessage::LaunchRemoteAppRequest {
-                            app_name_or_bundle,
-                        }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({"cmd": "launch_app", "app": app_name_or_bundle}),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P1(P1WindowMessage::CloseRemoteWindowRequest {
-                            window_id,
-                        }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({"cmd": "close_window", "windowId": window_id as u32}),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P1(P1WindowMessage::RequestLazyMenuBar { window_id }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({"cmd": "get_menu_bar", "windowId": window_id as u32}),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P1(P1WindowMessage::InvokeMenuBarItem { window_id, path }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "invoke_menu_item",
-                                    "windowId": window_id as u32,
-                                    "menuPath": path
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P0(P0InputMessage::MultiTouchFrame {
-                            window_id,
-                            tier,
-                            contacts,
-                        }) => {
-                            let tier_str = format!("{tier:?}");
-                            let contacts_json: Vec<serde_json::Value> = contacts
-                                .into_iter()
-                                .map(|c| {
-                                    serde_json::json!({
-                                        "contactId": c.contact_id,
-                                        "xNorm": c.x_norm,
-                                        "yNorm": c.y_norm,
-                                        "pressure": c.pressure,
-                                        "altitudeRad": c.altitude_rad,
-                                        "azimuthRad": c.azimuth_rad
-                                    })
-                                })
-                                .collect();
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "multitouch",
-                                    "windowId": window_id as u32,
-                                    "tier": tier_str,
-                                    "contacts": contacts_json
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P0(P0InputMessage::WindowResizeIntent30Hz {
-                            window_id,
-                            requested_width_pt,
-                            requested_height_pt,
-                        }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "resize_window",
-                                    "windowId": window_id as u32,
-                                    "widthPt": requested_width_pt,
-                                    "heightPt": requested_height_pt
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P0(P0InputMessage::MouseAction {
-                            window_id,
-                            kind,
-                            x_norm,
-                            y_norm,
-                            button,
-                            delta_x,
-                            delta_y,
-                        }) => {
-                            let kind_str = match kind {
-                                MouseActionKind::Move => "move",
-                                MouseActionKind::Down => "down",
-                                MouseActionKind::Up => "up",
-                                MouseActionKind::Scroll => "scroll",
-                            };
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "mouse",
-                                    "windowId": window_id as u32,
-                                    "kind": kind_str,
-                                    "xNorm": x_norm,
-                                    "yNorm": y_norm,
-                                    "button": button,
-                                    "deltaX": delta_x,
-                                    "deltaY": delta_y
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P0(P0InputMessage::KeyEvent {
-                            window_id,
-                            target_bundle_id,
-                            hid_usage_code,
-                            pressed,
-                            remap_ctrl_to_cmd,
-                        }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "key",
-                                    "windowId": window_id as u32,
-                                    "bundleId": target_bundle_id,
-                                    "hidUsage": hid_usage_code,
-                                    "pressed": pressed,
-                                    "remapCtrlToCmd": remap_ctrl_to_cmd
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P0(P0InputMessage::UnicodeTextInput { window_id, text }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "unicode_text",
-                                    "windowId": window_id as u32,
-                                    "text": text
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P2(P2BridgeMessage::AppIconRequest { bundle_id }) => {
-                            let cached = icons_ref.lock().await.get(&bundle_id).cloned();
-                            if let Some((width_px, height_px, rgba_bytes)) = cached {
-                                let _ = bus
-                                    .send(&ControlMessage::P2(P2BridgeMessage::AppIconResponse {
-                                        bundle_id,
-                                        width_px,
-                                        height_px,
-                                        rgba_bytes,
-                                    }))
-                                    .await;
-                            } else {
-                                if let Ok(mut set) = pending_icons.lock() {
-                                    set.insert(bundle_id.clone());
-                                }
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({
-                                        "cmd": "get_app_icon",
-                                        "bundleId": bundle_id
-                                    }),
-                                )
-                                .await;
-                            }
-                        }
-                        ControlMessage::P2(P2BridgeMessage::ClipboardImagePullRequest {
-                            sequence,
-                        }) => {
-                            write_agent_cmd(
-                                &stdin_ref,
-                                serde_json::json!({
-                                    "cmd": "pull_clipboard_image",
-                                    "sequence": sequence
-                                }),
-                            )
-                            .await;
-                        }
-                        ControlMessage::P2(P2BridgeMessage::ClipboardMetadata {
-                            sequence,
-                            inline_utf8_text,
-                            promised_image_bytes,
-                            ..
-                        }) => {
-                            if promised_image_bytes.is_some() {
-                                let _ = bus
-                                    .send(&ControlMessage::P2(
-                                        P2BridgeMessage::ClipboardImagePullRequest { sequence },
-                                    ))
-                                    .await;
-                            } else if let Some(text) = inline_utf8_text {
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({
-                                        "cmd": "set_clipboard",
-                                        "text": text
-                                    }),
-                                )
-                                .await;
-                            }
-                        }
-                        ControlMessage::P3(P3BulkMessage::ClipboardImagePullChunk {
-                            sequence,
-                            offset: _,
-                            eof,
-                            chunk,
-                        }) => {
-                            let buf = rx_clip_bufs.entry(sequence).or_default();
-                            if buf.len().saturating_add(chunk.len()) <= 16 * 1024 * 1024 {
-                                buf.extend_from_slice(&chunk);
-                            }
-                            if eof && let Some(full) = rx_clip_bufs.remove(&sequence) {
-                                let tmp_path = std::env::temp_dir()
-                                    .join(format!("sillicon-clip-{conn_id}-{sequence}.png"));
-                                if std::fs::write(&tmp_path, &full).is_ok() {
-                                    write_agent_cmd(
-                                        &stdin_ref,
-                                        serde_json::json!({
-                                            "cmd": "set_clipboard_image",
-                                            "path": tmp_path.to_string_lossy()
-                                        }),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                        ControlMessage::P3(P3BulkMessage::DragEnterFileChunk {
-                            transfer_id,
-                            relative_name,
-                            offset: _,
-                            eof,
-                            chunk,
-                        }) => {
-                            use std::io::Write as _;
-                            if !active_drops.contains_key(&transfer_id) {
-                                let dir = host_downloads_sillicon_dir();
-                                if std::fs::create_dir_all(&dir).is_ok() {
-                                    let clean_name = sanitize_drop_filename(&relative_name);
-                                    let dest = unique_download_path(&dir, &clean_name);
-                                    if let Ok(file) = std::fs::File::create(&dest) {
-                                        active_drops.insert(
-                                            transfer_id,
-                                            IncomingFileDropTransfer {
-                                                file,
-                                                path: dest,
-                                                clean_name,
-                                                bytes_written: 0,
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(st) = active_drops.get_mut(&transfer_id)
-                                && st.bytes_written.saturating_add(chunk.len() as u64)
-                                    <= 512 * 1024 * 1024
-                                && st.file.write_all(&chunk).is_ok()
-                            {
-                                st.bytes_written =
-                                    st.bytes_written.saturating_add(chunk.len() as u64);
-                            }
-                            if eof && let Some(mut st) = active_drops.remove(&transfer_id) {
-                                let _ = st.file.flush();
-                                let path_str = st.path.to_string_lossy().to_string();
-                                let cur_wid = active_stream_wid.load(Ordering::Relaxed);
-                                write_agent_cmd(
-                                    &stdin_ref,
-                                    serde_json::json!({
-                                        "cmd": "file_dropped",
-                                        "path": path_str,
-                                        "windowId": cur_wid as u32
-                                    }),
-                                )
-                                .await;
-                                let _ = bus
-                                    .send(&ControlMessage::P2(
-                                        P2BridgeMessage::FileTransferComplete {
-                                            transfer_id,
-                                            relative_name: st.clean_name,
-                                            saved_path: path_str,
-                                            total_bytes: st.bytes_written,
-                                        },
-                                    ))
-                                    .await;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                if audio_subscribed.swap(false, Ordering::Relaxed) {
-                    let mut rc = audio_rc_ref.lock().await;
-                    *rc = rc.saturating_sub(1);
-                    if *rc == 0 {
-                        write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "stop_audio"})).await;
-                    }
-                }
-                let prev_wid = active_stream_wid.swap(0, Ordering::Relaxed);
-                if prev_wid != 0 {
-                    let should_stop = {
-                        let mut counts = refcounts_ref.lock().await;
-                        if let Some(c) = counts.get_mut(&prev_wid) {
-                            *c = c.saturating_sub(1);
-                            if *c == 0 {
-                                counts.remove(&prev_wid);
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
+    let host_res = HostSessionResources {
+        conn_counter: Arc::new(AtomicU64::new(1)),
+        stdin_ref: agent_stdin.clone(),
+        b_tx: bridge_tx.clone(),
+        cache_ref: cached_catalog.clone(),
+        icons_ref: host_icon_cache.clone(),
+        refcounts_ref: stream_refcounts.clone(),
+        audio_rc_ref: audio_refcount.clone(),
+        shared_ref: shared.clone(),
+    };
+    let mut _quic_guards = Vec::with_capacity(quic_eps.len());
+    for quic_ep in quic_eps {
+        let ep_res = host_res.clone();
+        let quic_task = tokio::spawn(async move {
+            while let Some(incoming) = quic_ep.accept().await {
+                let session_res = ep_res.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = incoming.await else {
+                        return;
                     };
-                    if should_stop {
-                        write_agent_cmd(
-                            &stdin_ref,
-                            serde_json::json!({"cmd": "stop_stream", "windowId": prev_wid as u32}),
-                        )
-                        .await;
-                    }
-                }
-                write_agent_cmd(&stdin_ref, serde_json::json!({"cmd": "release_modifiers"})).await;
-                out_task.abort();
-            });
-        }
-    });
-    let _quic_guard = ScopedTaskAbortGuard(quic_task);
+                    let conn_id = session_res.conn_counter.fetch_add(1, Ordering::Relaxed);
+                    let tel = Arc::new(BusTelemetryCounters::default());
+                    let qbus = QuinnControlBus::with_telemetry(conn.clone(), tel.clone());
+                    let rx = spawn_incoming_dispatch(conn, tel);
+                    run_host_client_session(conn_id, SessionBus::Quic(qbus), rx, session_res).await;
+                });
+            }
+        });
+        _quic_guards.push(ScopedTaskAbortGuard(quic_task));
+    }
 
     let norm_expected = normalize_pairing_code(&pairing_code);
+    let _tcp_v6_guard = tcp_v6_listener.map(|v6_listener| {
+        let caps_v6 = host_caps.clone();
+        let pass_v6 = pairing_code.clone();
+        let digits_v6 = norm_expected.clone();
+        let res_v6 = host_res.clone();
+        ScopedTaskAbortGuard(tokio::spawn(async move {
+            while let Ok((sock, peer)) = v6_listener.accept().await {
+                spawn_tcp_handshake_conn(
+                    sock,
+                    peer,
+                    port,
+                    quic_port,
+                    caps_v6.clone(),
+                    pass_v6.clone(),
+                    digits_v6.clone(),
+                    res_v6.clone(),
+                );
+            }
+        }))
+    });
+
     loop {
         match tcp_listener.accept().await {
-            Ok((mut sock, peer)) => {
-                let caps_clone = host_caps.clone();
-                let pass_raw = pairing_code.clone();
-                let pass_digits = norm_expected.clone();
-                let shared_c = shared.clone();
-                tokio::spawn(async move {
-                    let ok = run_server_handshake(&mut sock, &caps_clone, |_u, p| {
-                        let got_digits = normalize_pairing_code(p);
-                        pass_raw.is_empty()
-                            || p == pass_raw
-                            || (!pass_digits.is_empty() && got_digits == pass_digits)
-                    })
-                    .await;
-                    if ok.is_ok()
-                        && let Some(sh) = shared_c
-                    {
-                        let mut s = sh.lock().await;
-                        s.host_connected_clients += 1;
-                        s.host_server_status = format!("TCP {port} / QUIC {quic_port} ({peer})");
-                    }
-                });
+            Ok((sock, peer)) => {
+                spawn_tcp_handshake_conn(
+                    sock,
+                    peer,
+                    port,
+                    quic_port,
+                    host_caps.clone(),
+                    pairing_code.clone(),
+                    norm_expected.clone(),
+                    host_res.clone(),
+                );
             }
             Err(_) => break,
         }
     }
 
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+async fn upgrade_tcp_with_stop(
+    tcp: &mut TcpStream,
+    stop_rx: &mut tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), Option<String>> {
+    tokio::select! {
+        _ = stop_rx => Err(None),
+        r = tokio::time::timeout(Duration::from_secs(5), client_upgrade_tcp_stream(tcp)) => {
+            match r {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(Some(format!("tcp upgrade failed: {e}"))),
+                Err(_) => Err(Some("tcp upgrade timed out".to_string())),
+            }
+        }
+    }
 }
 
 /// Runs a native borderless Coherence window (`NSWindow`+`CAMetalLayer` / `HWND`+`D3D11`).
@@ -3550,6 +3832,8 @@ pub fn run_seamless_shell_mode(
     remote_addr: Option<String>,
     pairing_code: Option<String>,
     audio_enabled: bool,
+    allow_tcp_fallback: bool,
+    prefer_tcp_fallback: bool,
 ) -> Result<(), String> {
     let mut shell = NativeDesktopShell::new().map_err(|e| e.to_string())?;
     let mut win_w = width_pt.max(480.0);
@@ -3588,7 +3872,13 @@ pub fn run_seamless_shell_mode(
     if let Some(addr_str) = remote_addr {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (addr_str, pairing_code, audio_enabled);
+            let _ = (
+                addr_str,
+                pairing_code,
+                audio_enabled,
+                allow_tcp_fallback,
+                prefer_tcp_fallback,
+            );
             return Err("remote hardware decode unsupported on this platform".into());
         }
 
@@ -3729,6 +4019,12 @@ pub fn run_seamless_shell_mode(
                     let mut cached_dec_prefs: Option<(bool, bool)> = None;
                     let backoffs_ms = [500u64, 1000, 2000, 4000];
                     let mut attempt = 0usize;
+                    let mut prefer_tcp = allow_tcp_fallback && prefer_tcp_fallback;
+
+                    let (host_part, port_num) = normalize_host_and_port(&addr_str, 5950);
+                    let dial_addr = format_host_port(&host_part, port_num);
+                    let quic_port_num = port_num.saturating_add(1);
+                    let quic_host = format_host_port(&host_part, quic_port_num);
 
                     'reconnect: loop {
                         let _ = status_tx.send(if attempt == 0 {
@@ -3738,11 +4034,12 @@ pub fn run_seamless_shell_mode(
                         });
                         let tcp_res = tokio::select! {
                             _ = &mut stop_rx => break 'reconnect,
-                            r = tokio::time::timeout(Duration::from_secs(8), TcpStream::connect(&addr_str)) => r,
+                            r = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&dial_addr)) => r,
                         };
                         let mut tcp = match tcp_res {
                             Ok(Ok(s)) => {
-                                append_net_log("tcp connected");
+                                let _ = s.set_nodelay(true);
+                                append_net_log(&format!("tcp connected: {dial_addr}"));
                                 s
                             }
                             Ok(Err(e)) => {
@@ -3831,55 +4128,129 @@ pub fn run_seamless_shell_mode(
                             break 'reconnect;
                         };
 
-                        let mut parts = addr_str.rsplitn(2, ':');
-                        let port_num: u16 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(5950);
-                        let host_part = parts.next().unwrap_or("127.0.0.1");
-                        let quic_host = format!("{host_part}:{}", port_num.saturating_add(1));
-                        let lookup_res = tokio::select! {
-                            _ = &mut stop_rx => break 'reconnect,
-                            r = tokio::net::lookup_host(&quic_host) => r,
-                        };
-                        let Some(qaddr) = lookup_res.ok().and_then(|mut it| it.next()) else {
-                            append_net_log(&format!("quic lookup failed: {quic_host}"));
-                            let _ = status_tx.send("[QUIC Address Error]".into());
-                            break 'reconnect;
-                        };
-                        let quic_res = tokio::select! {
-                            _ = &mut stop_rx => break 'reconnect,
-                            r = tokio::time::timeout(Duration::from_secs(8), connect_client_bus(qaddr, None)) => r,
-                        };
-                        let (cli_ep, cli_conn) = match quic_res {
-                            Ok(Ok(pair)) => {
-                                append_net_log(&format!("quic connected: {qaddr}"));
-                                pair
-                            }
-                            Ok(Err(e)) => {
-                                append_net_log(&format!("quic connect failed: {e}"));
-                                let _ = status_tx.send("[Reconnecting...]".into());
-                                let delay = backoffs_ms[attempt.min(backoffs_ms.len() - 1)];
-                                attempt += 1;
-                                append_net_log(&format!("reconnecting in {delay}ms (attempt {attempt})"));
-                                tokio::select! {
-                                    _ = &mut stop_rx => break 'reconnect,
-                                    _ = tokio::time::sleep(Duration::from_millis(delay)) => continue 'reconnect,
-                                }
-                            }
-                            Err(_) => {
-                                append_net_log("quic connect timed out");
-                                let _ = status_tx.send("[Reconnecting...]".into());
-                                let delay = backoffs_ms[attempt.min(backoffs_ms.len() - 1)];
-                                attempt += 1;
-                                append_net_log(&format!("reconnecting in {delay}ms (attempt {attempt})"));
-                                tokio::select! {
-                                    _ = &mut stop_rx => break 'reconnect,
-                                    _ = tokio::time::sleep(Duration::from_millis(delay)) => continue 'reconnect,
-                                }
-                            }
-                        };
                         let tel = Arc::new(BusTelemetryCounters::default());
-                        let bus = QuinnControlBus::with_telemetry(cli_conn.clone(), tel.clone());
-                        let (mut ctrl_rx, mut video_rx, mut audio_rx) =
-                            spawn_incoming_dispatch_with_media(cli_conn.clone(), tel);
+                        let mut _keep_ep = None;
+                        let mut _keep_tcp_guard = None;
+
+                        let (bus, mut ctrl_rx, mut video_rx, mut audio_rx) = if prefer_tcp {
+                            match upgrade_tcp_with_stop(&mut tcp, &mut stop_rx).await {
+                                Ok(()) => {}
+                                Err(None) => break 'reconnect,
+                                Err(Some(e)) => {
+                                    append_net_log(&e);
+                                    let _ = status_tx.send("[Reconnecting...]".into());
+                                    let delay = backoffs_ms[attempt.min(backoffs_ms.len() - 1)];
+                                    attempt += 1;
+                                    append_net_log(&format!("reconnecting in {delay}ms (attempt {attempt})"));
+                                    tokio::select! {
+                                        _ = &mut stop_rx => break 'reconnect,
+                                        _ = tokio::time::sleep(Duration::from_millis(delay)) => continue 'reconnect,
+                                    }
+                                }
+                            }
+                            append_net_log(&format!("tcp bus connected: {dial_addr}"));
+                            let (tbus, c_rx, v_rx, a_rx, tcp_guard) = spawn_tcp_bus_with_media(
+                                tcp,
+                                TcpRole::Client,
+                                &hs_outcome.keys.quic_session_token,
+                                tel.clone(),
+                            );
+                            _keep_tcp_guard = Some(tcp_guard);
+                            (SessionBus::Tcp(tbus), c_rx, v_rx, a_rx)
+                        } else {
+                            let peer_quic_addr = tcp
+                                .peer_addr()
+                                .ok()
+                                .map(|p| SocketAddr::new(normalize_ip(p.ip()), quic_port_num));
+
+                            let qaddr_opt = match peer_quic_addr {
+                                Some(addr) => Some(addr),
+                                None => {
+                                    let lookup_res = tokio::select! {
+                                        _ = &mut stop_rx => break 'reconnect,
+                                        r = tokio::net::lookup_host(&quic_host) => r,
+                                    };
+                                    lookup_res.ok().and_then(|mut it| it.next())
+                                }
+                            };
+
+                            let quic_timeout = if allow_tcp_fallback {
+                                Duration::from_secs(5)
+                            } else {
+                                Duration::from_secs(12)
+                            };
+                            let quic_outcome = match qaddr_opt {
+                                Some(qaddr) => {
+                                    let res = tokio::select! {
+                                        _ = &mut stop_rx => break 'reconnect,
+                                        r = tokio::time::timeout(quic_timeout, connect_client_bus(qaddr, None)) => r,
+                                    };
+                                    match res {
+                                        Ok(Ok(pair)) => Ok((qaddr, pair)),
+                                        Ok(Err(e)) => Err(format!("quic connect failed: {e}")),
+                                        Err(_) => Err("quic connect timed out".to_string()),
+                                    }
+                                }
+                                None => Err(format!("quic lookup failed: {quic_host}")),
+                            };
+
+                            match quic_outcome {
+                                Ok((qaddr, (cli_ep, cli_conn))) => {
+                                    drop(tcp);
+                                    append_net_log(&format!("quic connected: {qaddr}"));
+                                    _keep_ep = Some(cli_ep);
+                                    let qbus = QuinnControlBus::with_telemetry(cli_conn.clone(), tel.clone());
+                                    let (c_rx, v_rx, a_rx) =
+                                        spawn_incoming_dispatch_with_media(cli_conn, tel.clone());
+                                    (SessionBus::Quic(qbus), c_rx, v_rx, a_rx)
+                                }
+                                Err(err_msg) if allow_tcp_fallback => {
+                                    append_net_log(&format!("{err_msg}; trying TCP fallback"));
+                                    match upgrade_tcp_with_stop(&mut tcp, &mut stop_rx).await {
+                                        Ok(()) => {
+                                            prefer_tcp = true;
+                                            append_net_log(&format!("tcp fallback active: {dial_addr}"));
+                                            let (tbus, c_rx, v_rx, a_rx, tcp_guard) =
+                                                spawn_tcp_bus_with_media(
+                                                    tcp,
+                                                    TcpRole::Client,
+                                                    &hs_outcome.keys.quic_session_token,
+                                                    tel.clone(),
+                                                );
+                                            _keep_tcp_guard = Some(tcp_guard);
+                                            (SessionBus::Tcp(tbus), c_rx, v_rx, a_rx)
+                                        }
+                                        Err(None) => break 'reconnect,
+                                        Err(Some(e)) => {
+                                            append_net_log(&e);
+                                            let _ = status_tx.send("[Reconnecting...]".into());
+                                            let delay = backoffs_ms[attempt.min(backoffs_ms.len() - 1)];
+                                            attempt += 1;
+                                            append_net_log(&format!("reconnecting in {delay}ms (attempt {attempt})"));
+                                            tokio::select! {
+                                                _ = &mut stop_rx => break 'reconnect,
+                                                _ = tokio::time::sleep(Duration::from_millis(delay)) => continue 'reconnect,
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err_msg) => {
+                                    append_net_log(&err_msg);
+                                    if qaddr_opt.is_none() {
+                                        let _ = status_tx.send("[QUIC Address Error]".into());
+                                        break 'reconnect;
+                                    }
+                                    let _ = status_tx.send("[Reconnecting...]".into());
+                                    let delay = backoffs_ms[attempt.min(backoffs_ms.len() - 1)];
+                                    attempt += 1;
+                                    append_net_log(&format!("reconnecting in {delay}ms (attempt {attempt})"));
+                                    tokio::select! {
+                                        _ = &mut stop_rx => break 'reconnect,
+                                        _ = tokio::time::sleep(Duration::from_millis(delay)) => continue 'reconnect,
+                                    }
+                                }
+                            }
+                        };
 
                         if bus
                             .send(&ControlMessage::P1(P1WindowMessage::StreamWindowRequest {
@@ -3925,11 +4296,12 @@ pub fn run_seamless_shell_mode(
                         }
                         attempt = 0;
 
-                        let _keep_ep = cli_ep;
+                        let quic_closed = bus.closed();
+                        tokio::pin!(quic_closed);
                         loop {
                             tokio::select! {
                                 _ = &mut stop_rx => break 'reconnect,
-                                _ = cli_conn.closed() => {
+                                _ = &mut quic_closed => {
                                     break;
                                 }
                                 maybe_ctrl = ctrl_rx.recv() => {
@@ -4700,5 +5072,37 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(192, 168, 2, 228))
         );
         assert_eq!(hosts[0].seen_at_ms, 11_000);
+    }
+
+    #[test]
+    fn normalize_host_and_port_handles_ipv4_ipv6_schemes_and_explicit_ports() {
+        assert_eq!(
+            normalize_host_and_port("100.64.0.17", 5950),
+            ("100.64.0.17".into(), 5950)
+        );
+        assert_eq!(
+            normalize_host_and_port("100.64.0.17:6000", 5950),
+            ("100.64.0.17".into(), 6000)
+        );
+        assert_eq!(
+            normalize_host_and_port("mac.tailnet.ts.net:5950", 5950),
+            ("mac.tailnet.ts.net".into(), 5950)
+        );
+        assert_eq!(
+            normalize_host_and_port("sillicon://192.168.2.228:5960/", 5950),
+            ("192.168.2.228".into(), 5960)
+        );
+        assert_eq!(
+            normalize_host_and_port("fd7a:115c:a1e0::1", 5950),
+            ("fd7a:115c:a1e0::1".into(), 5950)
+        );
+        assert_eq!(
+            normalize_host_and_port("[fd7a:115c:a1e0::1]:5960", 5950),
+            ("fd7a:115c:a1e0::1".into(), 5960)
+        );
+        assert_eq!(format_host_port("fd7a:115c:a1e0::1", 5951), "[fd7a:115c:a1e0::1]:5951");
+        assert_eq!(format_host_port("100.64.0.17", 5951), "100.64.0.17:5951");
+        let mapped: IpAddr = "::ffff:192.168.2.228".parse().unwrap();
+        assert_eq!(normalize_ip(mapped), IpAddr::V4(Ipv4Addr::new(192, 168, 2, 228)));
     }
 }

@@ -9,7 +9,7 @@ description = "Clean-room TCP 5900 handshake, capability negotiation, and UDP SR
 
 [dependencies]
 bytes.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

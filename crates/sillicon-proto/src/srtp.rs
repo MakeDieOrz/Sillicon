@@ -1,6 +1,6 @@
 //! Clean-room RFC 3711 SRTP packet sealing & verification (`SPEC-003`).
 
-use ring::hmac;
+use aws_lc_rs::hmac;
 
 use crate::{ProtoError, RtpHeader};
 

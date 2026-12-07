@@ -58,6 +58,8 @@ fn main() -> ExitCode {
         let mut remote_addr: Option<String> = None;
         let mut pairing_code: Option<String> = None;
         let mut audio_enabled = true;
+        let mut allow_tcp_fallback = false;
+        let mut prefer_tcp_fallback = false;
         let mut i = 1usize;
         while i < args.len() {
             match args[i].as_str() {
@@ -97,6 +99,14 @@ fn main() -> ExitCode {
                     audio_enabled = false;
                     i += 1;
                 }
+                "--allow-tcp-fallback" => {
+                    allow_tcp_fallback = true;
+                    i += 1;
+                }
+                "--prefer-tcp" => {
+                    prefer_tcp_fallback = true;
+                    i += 1;
+                }
                 _ => i += 1,
             }
         }
@@ -110,6 +120,8 @@ fn main() -> ExitCode {
             remote_addr,
             pairing_code,
             audio_enabled,
+            allow_tcp_fallback,
+            prefer_tcp_fallback,
         ) {
             eprintln!("Seamless shell exited with error: {err}");
             return ExitCode::FAILURE;

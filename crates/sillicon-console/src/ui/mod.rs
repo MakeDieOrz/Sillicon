@@ -175,6 +175,7 @@ impl SilliconConsoleApp {
         runtime.drag_enter_prestage = cfg.drag_enter_prestage;
         runtime.virtual_smb_drive = cfg.virtual_smb_drive;
         runtime.audio_enabled = cfg.audio_enabled;
+        runtime.allow_tcp_fallback = cfg.allow_tcp_fallback;
         runtime.headless_virtual_display = cfg.headless_virtual_display;
         if !cfg.bundle_rules.is_empty() {
             runtime.bundle_rules = cfg
@@ -480,16 +481,17 @@ impl SilliconConsoleApp {
     }
 
     pub fn submit_add_by_address(&mut self) {
-        let addr = self.add_address_input.trim().to_owned();
-        if addr.is_empty() {
+        let raw_addr = self.add_address_input.trim();
+        if raw_addr.is_empty() {
             return;
         }
+        let (addr, port) =
+            crate::session::normalize_host_and_port(raw_addr, self.add_port_input.max(1));
         let label = if self.add_name_input.trim().is_empty() {
             addr.clone()
         } else {
             self.add_name_input.trim().to_owned()
         };
-        let port = self.add_port_input.max(1);
         let id = format!("manual-{addr}-{port}");
         let prof = if let Some(pos) = self.profiles.iter().position(|p| p.id == id) {
             self.profiles[pos].label = label;
@@ -559,6 +561,7 @@ impl SilliconConsoleApp {
             drag_enter_prestage: self.runtime.drag_enter_prestage,
             virtual_smb_drive: self.runtime.virtual_smb_drive,
             audio_enabled: self.runtime.audio_enabled,
+            allow_tcp_fallback: self.runtime.allow_tcp_fallback,
             headless_virtual_display: self.runtime.headless_virtual_display,
             launch_at_login: self.launch_at_login,
             show_in_menu_bar: self.show_in_menu_bar,
