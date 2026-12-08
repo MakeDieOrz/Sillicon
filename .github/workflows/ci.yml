@@ -26,7 +26,7 @@ env:
 jobs:
   macos-ci:
     name: macOS Workspace, SwiftPM & DriverKit
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 35
     steps:
       - name: Checkout
@@ -65,14 +65,14 @@ jobs:
         uses: actions/cache@v5
         with:
           path: mac-host/SilliconAgent/.build
-          key: spm-sillicon-agent-xcode27-${{ hashFiles('mac-host/SilliconAgent/Package.swift', 'mac-host/SilliconAgent/Sources/**', 'mac-host/SilliconAgent/Tests/**') }}
+          key: spm-sillicon-agent-macos-${{ hashFiles('mac-host/SilliconAgent/Package.swift', 'mac-host/SilliconAgent/Sources/**', 'mac-host/SilliconAgent/Tests/**') }}
           restore-keys: |
-            spm-sillicon-agent-xcode27-
+            spm-sillicon-agent-macos-
 
       - name: Run SilliconAgent SwiftPM tests
         run: swift test --package-path mac-host/SilliconAgent
 
-      - name: Build HIDDriverKit 27 touch driver
+      - name: Build HIDDriverKit touch driver
         run: bash mac-host/SilliconTouchDriver/build-dext.sh
 
   windows-ci:

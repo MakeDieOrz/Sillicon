@@ -25,7 +25,7 @@ env:
 jobs:
   build-macos:
     name: Build macOS Universal (.dmg & .pkg)
-    runs-on: xcode-27
+    runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - name: Checkout
@@ -51,9 +51,9 @@ jobs:
         uses: actions/cache@v5
         with:
           path: mac-host/SilliconAgent/.build
-          key: spm-release-xcode27-${{ hashFiles('mac-host/SilliconAgent/Package.swift', 'mac-host/SilliconAgent/Sources/**') }}
+          key: spm-release-macos-${{ hashFiles('mac-host/SilliconAgent/Package.swift', 'mac-host/SilliconAgent/Sources/**') }}
           restore-keys: |
-            spm-release-xcode27-
+            spm-release-macos-
 
       - name: Resolve version tag
         shell: bash
